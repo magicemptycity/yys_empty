@@ -70,10 +70,12 @@ if sys.platform != 'win32':
             _sync_directory(src_dir)
 else:
     from ctypes import windll, WinError
+    from time import sleep
 
     _MOVEFILE_REPLACE_EXISTING = 0x1
     _MOVEFILE_WRITE_THROUGH = 0x8
     _windows_default_flags = _MOVEFILE_WRITE_THROUGH
+    _RETRYABLE_REPLACE_ERRORS = (5, 32, 33)  # Access denied, sharing violation, lock violation
 
 
     def _handle_errors(rv):
@@ -82,10 +84,19 @@ else:
 
 
     def _replace_atomic(src, dst):
-        _handle_errors(windll.kernel32.MoveFileExW(
-            _path_to_unicode(src), _path_to_unicode(dst),
-            _windows_default_flags | _MOVEFILE_REPLACE_EXISTING
-        ))
+        src, dst = _path_to_unicode(src), _path_to_unicode(dst)
+        move = windll.kernel32.MoveFileExW
+        flags = _windows_default_flags | _MOVEFILE_REPLACE_EXISTING
+        # A reader holding either file open can briefly block the rename.
+        # Keep the synced temporary file and retry only the replacement.
+        for delay in (0.05, 0.1, 0.2, 0.4, None):
+            try:
+                _handle_errors(move(src, dst, flags))
+                return
+            except OSError as exc:
+                if delay is None or exc.winerror not in _RETRYABLE_REPLACE_ERRORS:
+                    raise
+                sleep(delay)
 
 
     def _move_atomic(src, dst):
