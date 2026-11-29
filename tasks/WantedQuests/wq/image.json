@@ -151,5 +151,14 @@
     "method": "Template matching",
     "threshold": 0.8,
     "description": "探索界面,左侧任务列表右上角右下角标志"
+  },
+  {
+    "itemName": "mystery",
+    "imageName": "wq_mystery.png",
+    "roiFront": "38,382,35,46",
+    "roiBack": "11,114,96,403",
+    "method": "Template matching",
+    "threshold": 0.85,
+    "description": "探索列表中的神秘妖怪问号，动态查找所有位置"
   }
 ]

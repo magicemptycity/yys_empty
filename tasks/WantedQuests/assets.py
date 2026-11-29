@@ -135,6 +135,11 @@ class WantedQuestsAssets:
 	I_WQ_LIST_TOP_BOTTOM_CHECK = RuleImage(roi_front=(120,125,25,425), roi_back=(120,125,25,425), threshold=0.8, method="Template matching", file="./tasks/WantedQuests/wq/wq_list_top_bottom_check.png")
 
 
+	# Image Rule Assets
+	# 探索列表中的神秘妖怪问号，动态查找所有位置
+	I_MYSTERY = RuleImage(roi_front=(38,382,35,46), roi_back=(11,114,96,403), threshold=0.85, method="Template matching", file="./tasks/WantedQuests/wq/wq_mystery.png")
+
+
 	# Ocr Rule Assets
 	# 挑战券的数量 
 	O_WQ_NUMBER = RuleOcr(roi=(523,12,110,41), area=(523,12,110,41), mode="Digit", method="Default", keyword="", name="wq_number")

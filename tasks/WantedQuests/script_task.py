@@ -4,6 +4,8 @@
 from datetime import timedelta, time, datetime
 from time import sleep
 
+import cv2
+
 from tasks.GameUi.default_pages import page_battle_prepare, page_battle
 from tasks.GameUi.matcher import any_of
 from typing import List, Callable, Optional
@@ -32,6 +34,10 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
     wq_executed_set: set[WQInfo] = set()
 
     def run(self):
+        # 只在本轮记住详情打开失败的头像内容，不缓存列表序号或坐标。
+        self._wq_detail_failures = []
+        self._wq_selected_icon = None
+        self._wq_selected_failure = None
         con = self.config.model.wanted_quests
         unwanted_boss_names = con.wanted_quests_config.unwanted_boss_names
         if unwanted_boss_names is not None and unwanted_boss_names != '':
@@ -59,6 +65,9 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
             raise TaskEnd('WantedQuests')
 
         error_count = 0
+        skipped_scan_count = 0
+        detail_error_count = 0
+        retry_details = False
         while 1:
             self.screenshot()
             if not self.is_wq_remained():
@@ -77,17 +86,44 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
                 break
             cu, re, total, self.O_WQ_TEXT_ALL.area = self.find_wq(self.device.image)
             if re == -1:
-                error_count += 1
-                # 没找到任务 尝试上滑
+                if self._wq_scan_skipped:
+                    error_count = 0
+                    skipped_scan_count += 1
+                    if skipped_scan_count >= 8:
+                        logger.info('No ordinary wanted quests found after list scan; '
+                                    'mysterious quests stay tracked, unreadable details deferred')
+                        break
+                else:
+                    error_count += 1
+                # 当前屏没有可选任务时仍检查后面的列表；每次滑动后重新定位问号。
                 self.swipe(self.S_WQ_LIST_UP, interval=1)
                 sleep(1)
                 continue
             error_count = 0
+            skipped_scan_count = 0
             if not self.open_wq_info():
+                if self._wq_selected_failure is None and self._wq_selected_icon is not None:
+                    self._wq_selected_failure = [self._wq_selected_icon, 0]
+                    self._wq_detail_failures.append(self._wq_selected_failure)
+                if self._wq_selected_failure is not None:
+                    self._wq_selected_failure[1] += 1
+                detail_error_count += 1
+                # 即使头像动画导致重试记录匹配失败，也不能无限重开详情。
+                if detail_error_count >= 6:
+                    logger.warning('Wanted quest detail retries exhausted; retry later')
+                    retry_details = True
+                    break
                 continue
+            detail_error_count = 0
+            if self._wq_selected_failure is not None:
+                self._wq_selected_failure[1] = 0
             self.execute_mission(total - cu)
             sleep(1.5)
-        self.next_run()
+        if retry_details or any(attempts for _, attempts in self._wq_detail_failures):
+            logger.warning('Some wanted quest details were unreadable; retry in 5 minutes')
+            self.set_next_run(task='WantedQuests', target=datetime.now() + timedelta(minutes=5))
+        else:
+            self.next_run()
         raise TaskEnd('WantedQuests')
 
     def open_wq_info(self) -> bool:
@@ -95,10 +131,19 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
         timeout_timer = Timer(5).start()
         while not timeout_timer.reached():
             self.screenshot()
-            if self.appear(self.I_TRACE_TRUE):
+            if self.appear(self.I_TRACE_TRUE) or self.appear(self.I_TRACE_FALSE):
                 return True
-            self.click(self.O_WQ_TEXT_ALL, interval=1.2)
+            # 已有详情遮罩时不要继续点击其后方的列表。
+            if not self.appear(self.I_UI_BACK_RED):
+                self.click(self.O_WQ_TEXT_ALL, interval=1.2)
+        logger.warning('Wanted quest detail not recognized within 5s; close and retry')
+        self._close_wq_info()
         return False
+
+    def _close_wq_info(self):
+        """不依赖追踪按钮，关闭详情后才允许读取探索列表。"""
+        self.ui_click_until_disappear(self.I_UI_BACK_RED)
+        self.goto_page(page_exploration)
 
     def next_run(self):
         before_end: time = self.get_config().before_end
@@ -280,8 +325,7 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
     def _skip_mission(self) -> bool:
         """取消追踪并关闭详情，回到探索页后再查找下一条悬赏。"""
         self.ui_click(self.I_TRACE_TRUE, self.I_TRACE_FALSE)
-        self.ui_click_until_disappear(self.I_UI_BACK_RED)
-        self.goto_page(page_exploration)
+        self._close_wq_info()
         return False
 
     def get_need_exec_wq(self, ordered_wq_infos: List[WQInfo]) -> Optional[WQInfo]:
@@ -604,9 +648,36 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
         ismatch = regex.match(res)
         return ismatch is not None
 
+    @staticmethod
+    def _wq_question_belongs_to_progress(question, progress_area) -> bool:
+        # 模板位置和进度来自同一张截图。只关联紧邻进度上方的头像，不跨到下一条。
+        _, x, y, w, h = question
+        px, py, pw, _ = progress_area
+        return abs((x + w / 2) - (px + pw / 2)) <= 45 and 0 < py - (y + h / 2) <= 80
+
+    @staticmethod
+    def _wq_task_icon(img, progress_area):
+        # 保存头像内容而非位置；任务补位/列表滑动后仍可关联同一个失败任务。
+        x, y, w, _ = progress_area
+        left = max(0, int(x + w / 2) - 24)
+        top = max(0, int(y) - 64)
+        return img[top:max(top, int(y) - 12), left:left + 48].copy()
+
+    def _find_wq_detail_failure(self, icon):
+        for failure in getattr(self, '_wq_detail_failures', []):
+            previous, _ = failure
+            # 去掉边缘、容忍 OCR 框的小幅偏移，避免把坐标当成任务身份。
+            template = previous[6:-6, 6:-6]
+            if template.size and icon.shape[0] >= template.shape[0] and icon.shape[1] >= template.shape[1]:
+                score = cv2.minMaxLoc(cv2.matchTemplate(icon, template, cv2.TM_CCOEFF_NORMED))[1]
+                if score >= 0.9:
+                    return failure
+        return None
+
     def find_wq(self, img) -> tuple[int, int, int, List[int]]:
         """
-        在探索页面从悬赏列表中找到可以执行的任务, 自动过滤已完成的任务(根据下方数字判断, 例12/12)
+        根据当前截图选取普通未完成悬赏，动态跳过带问号和本轮详情重试耗尽的条目。
+        完成项仍由主循环领奖；_wq_scan_skipped 区分主动跳过与列表识别失败。
 
         :param img: 当前截图
         :return: (已完成数量, 剩余数量, 总数量, roi列表)
@@ -622,6 +693,11 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
             return [x, y, w, h]
 
         res_list = self.O_WQ_TEXT_ALL.detect_and_ocr(img)
+        # 每次都在本次 img 内查找全部问号，不复用上轮位置，也不受问号数量限制。
+        questions = self.I_MYSTERY.match_all_any(img)
+        self._wq_scan_skipped = False
+        self._wq_selected_icon = None
+        self._wq_selected_failure = None
         import re
         reg_time = re.compile(r'^D?([01]?[0-9]|2[0-3]):([0-5]?[0-9]):?([0-5]?[0-9])?$')
         reg_fengyin = re.compile(r'.*[封|野]印.*')
@@ -631,7 +707,7 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
         reg_XX = re.compile(r'^(\d+)\1$')
         # 过滤掉协或者未知悬赏等其他无用字符
         reg_other = re.compile(r'[?？协边]')
-        for index, res in enumerate(res_list):
+        for res in sorted(res_list, key=lambda item: item.box[0, 1]):
             if reg_fengyin.match(res.ocr_text):
                 continue
             if reg_time.match(res.ocr_text):
@@ -652,6 +728,18 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
                 if cu == total:
                     # 该任务已完成，一般是悬赏任务，邀请人没有做导致的
                     continue
+                if any(self._wq_question_belongs_to_progress(question, xywh) for question in questions):
+                    logger.info(f'Skip mysterious wanted quest {res.ocr_text} @ {xywh}')
+                    self._wq_scan_skipped = True
+                    continue
+                icon = self._wq_task_icon(img, xywh)
+                failure = self._find_wq_detail_failure(icon)
+                if failure is not None and failure[1] >= 2:
+                    logger.info(f'Defer unreadable wanted quest {res.ocr_text}; continue with other quests')
+                    self._wq_scan_skipped = True
+                    continue
+                self._wq_selected_icon = icon
+                self._wq_selected_failure = failure
                 logger.info(f'find wq {res.ocr_text} @ {xywh}')
                 return cu, re, total, xywh
             # 例如：1414 66 1212
