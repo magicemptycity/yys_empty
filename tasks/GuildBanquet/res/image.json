@@ -3,7 +3,7 @@
     "itemName": "banquet_flag",
     "imageName": "res_banquet_flag.png",
     "roiFront": "1035,12,33,60",
-    "roiBack": "1035,12,33,60",
+    "roiBack": "965,12,50,60",
     "method": "Template matching",
     "threshold": 0.8,
     "description": "寮宴会集结标志"
