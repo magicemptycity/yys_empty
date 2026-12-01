@@ -42,25 +42,27 @@ class ConfigMenu:
         self.menu["多账号专属"] = [
             'MultiAccountAccounts',
             'MultiAccountKekkaiUtilize',
-            'MultiAccountKekkaiUtilizeNew',
-            'MultiAccountKekkaiActivationNew',
             'MultiAccountKekkaiActivation',
             'MultiAccountDelegation',
             'MultiAccountAreaBoss',
             'MultiAccountHunt',
             'MultiAccountRepeat',
-            'MultiAccountTaskOrchestration',
-            'MultiAccountRepeatNewNormal',
-            'MultiAccountRepeatNewCollection',
-            'MultiAccountCooperation',
-            'MultiAccountRepeatNewFixed',
-            'MultiAccountRepeatTimed',
             'MultiAccountRepeatMorning',
             'MultiAccountRepeatAfternoon',
             'MultiAccountRepeatMidnight',
             'MultiAccountRepeatDay',
             'MultiAccountRepeatWeek',
             'MultiAccountRepeatMonth',
+        ]
+        self.menu["多账号新专属"] = [
+            'MultiAccountKekkaiUtilizeNew',
+            'MultiAccountKekkaiActivationNew',
+            'MultiAccountTaskOrchestration',
+            'MultiAccountRepeatNewNormal',
+            'MultiAccountRepeatNewCollection',
+            'MultiAccountCooperation',
+            'MultiAccountRepeatNewFixed',
+            'MultiAccountRepeatTimed',
         ]
         # 每周任务
         self.menu["Weekly Task"] = ['TrueOrochi', 'RichMan', 'Secret', 'WeeklyTrifles', 'MysteryShop', 'Duel', 'Chess']

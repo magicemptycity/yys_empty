@@ -85,7 +85,7 @@ def _section(script_name: str, *, model=None):
         model = mm.config_cache(script_name).model
     section = getattr(model, "multi_account_repeat_new_fixed", None)
     if section is None:
-        raise HTTPException(status_code=404, detail="当前配置没有多账号多任务新")
+        raise HTTPException(status_code=404, detail="当前配置没有「多账号多任务顺序任务」")
     return section
 
 

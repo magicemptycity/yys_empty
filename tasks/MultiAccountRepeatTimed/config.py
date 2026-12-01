@@ -17,7 +17,7 @@ from tasks.MultiAccountTaskOrchestration.config import MultiAccountTaskConfigMod
 
 
 class MultiAccountRepeatTimedConfig(ConfigBase, extra="allow"):
-    """多账号多任务定时的公共运行配置。"""
+    """多账号多任务独立任务的公共运行配置。"""
 
     check_higher_priority_task: bool = Field(
         default=False,
@@ -68,7 +68,7 @@ class MultiAccountRepeatTimedTask(ConfigBase, extra="allow"):
 
 
 class MultiAccountRepeatTimedAccount(ConfigBase, extra="allow"):
-    """多账号多任务定时中的运行账号；登录信息由通用公共账号库同步。"""
+    """多账号多任务独立任务中的运行账号；登录信息由通用公共账号库同步。"""
 
     public_account_identifier: str = Field(default="", title="公共账号标识")
     character: str = Field(default="")
@@ -76,11 +76,11 @@ class MultiAccountRepeatTimedAccount(ConfigBase, extra="allow"):
     account: str = Field(default="")
     account_alias: str = Field(default="")
     apple_or_android: bool = Field(default=True)
-    # 仅控制“多账号多任务定时”内的该账号，不影响公共账号和其他新版功能。
+    # 仅控制“多账号多任务独立任务”内的该账号，不影响公共账号和其他新版功能。
     enabled: bool = Field(
         default=True,
         title="启用该功能账号",
-        description="停用后仅定时功能跳过该账号，保留任务、调度和运行记录。",
+        description="停用后仅「多账号多任务独立任务」跳过该账号，保留任务、调度和运行记录。",
     )
     last_complete_time: datetime = Field(default=datetime(2023, 1, 1), title="上次完整完成时间")
     completed_task_list: MultiLine = Field(
@@ -130,12 +130,12 @@ class MultiAccountRepeatTimedAccount(ConfigBase, extra="allow"):
 
 
 class MultiAccountRepeatTimed(ConfigBase, extra="allow"):
-    """完全独立的多账号多任务定时。"""
+    """多账号多任务独立任务：每个账号的每项任务分别调度。"""
 
     scheduler: Scheduler = Field(default_factory=Scheduler)
     multi_account_repeat_timed_config: MultiAccountRepeatTimedConfig = Field(
         default_factory=MultiAccountRepeatTimedConfig,
-        title="多账号多任务定时公共配置",
+        title="多账号多任务独立任务公共配置",
     )
     account_list: list[MultiAccountRepeatTimedAccount] = Field(default_factory=list, json_schema_extra={"default": []})
 

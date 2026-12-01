@@ -4,7 +4,7 @@ from module.config.utils import convert_to_underscore
 
 
 TASK_NAME_ALIASES = {
-    'MultiAccountRepeatTimed': ['多账号多任务定时'],
+    'MultiAccountRepeatTimed': ['多账号多任务独立任务', '独立任务', '多账号多任务定时'],
     'Restart': ['重启'],
     'Orochi': ['八岐大蛇'],
     'Sougenbi': ['业原火'],

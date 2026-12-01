@@ -14,7 +14,7 @@ class ScriptTask(MultiAccountRepeatNewBase):
     queue_mode: ClassVar[str] = "fixed_group"
     overview_kind: ClassVar[str] = "fixed"
     task_display_names: ClassVar[dict[str, str]] = {
-        "MultiAccountRepeatNewFixed": "多账号多任务新固定时间",
+        "MultiAccountRepeatNewFixed": "多账号多任务顺序任务",
     }
 
     def run(self):

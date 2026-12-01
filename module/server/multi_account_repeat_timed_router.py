@@ -69,7 +69,7 @@ def _section(script_name: str, *, model=None):
         model = mm.config_cache(script_name).model
     section = getattr(model, "multi_account_repeat_timed", None)
     if section is None:
-        raise HTTPException(status_code=404, detail="当前配置没有多账号多任务定时")
+        raise HTTPException(status_code=404, detail="当前配置没有「多账号多任务独立任务」")
     return section
 
 

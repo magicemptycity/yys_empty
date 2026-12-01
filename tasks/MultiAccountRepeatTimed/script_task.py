@@ -31,7 +31,7 @@ class ScriptTask(MultiAccountRepeatNewBase):
     multi_account_config_attr: ClassVar[str] = "multi_account_repeat_timed"
     priority_config_attr: ClassVar[str] = "multi_account_repeat_timed_config"
     fade_conf: MultiAccountRepeatTimed = None
-    task_display_names: ClassVar[dict[str, str]] = {"MultiAccountRepeatTimed": "多账号多任务定时"}
+    task_display_names: ClassVar[dict[str, str]] = {"MultiAccountRepeatTimed": "多账号多任务独立任务"}
 
     def run(self):
         logger.hr(self._current_task_display_name(), 1)

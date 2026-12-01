@@ -8,7 +8,7 @@ TASK_NAME_ALIASES = {
     'MultiAccountRepeatNew': ['多账号多任务新'],
     'MultiAccountRepeatNewNormal': ['多账号多任务新普通'],
     'MultiAccountCooperation': ['多账号协战'],
-    'MultiAccountRepeatNewFixed': ['多账号多任务新固定时间'],
+    'MultiAccountRepeatNewFixed': ['多账号多任务顺序任务', '顺序任务', '多账号多任务新固定时间'],
     'Restart': ['重启'],
     'Orochi': ['八岐大蛇'],
     'Sougenbi': ['业原火'],
