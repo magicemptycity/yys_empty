@@ -7,6 +7,7 @@ import copy
 from datetime import datetime
 from uuid import uuid4
 
+from module.config.multi_account_scheduler import set_timed_next_run, timed_next_run
 from module.config.utils import convert_to_underscore
 
 
@@ -14,6 +15,12 @@ def copy_task_configuration(source, target) -> None:
     """Do not copy status, completion/progress times or runtime_record."""
     target.config_mode = source.config_mode
     target.private_config = copy.deepcopy(source.private_config)
+
+
+def copy_timed_task_configuration(source, target) -> None:
+    copy_task_configuration(source, target)
+    # The private scheduler owns the time; keep the timed entry's legacy mirror in sync.
+    set_timed_next_run(target, timed_next_run(source))
 
 
 def copy_group_configuration(source, target_account) -> None:

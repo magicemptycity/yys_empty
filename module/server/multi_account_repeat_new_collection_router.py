@@ -44,8 +44,22 @@ def _instance(section, instance_id: str):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-def _save(script_name: str, section) -> None:
-    mm.config_cache(script_name).save_selected_fields({"multi_account_repeat_new_collection": section})
+def _edit(script_name, change, *, sync_schedule=False):
+    """Resolve, validate and mutate the latest collection under one file lock."""
+    result = None
+
+    def apply(section):
+        nonlocal result
+        try:
+            result = change(section)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if sync_schedule:
+            _sync_outer(section)
+        return section
+
+    mm.config_cache(script_name).update_selected_field("multi_account_repeat_new_collection", apply)
+    return result
 
 
 async def _broadcast_schedule(script_name: str) -> None:
@@ -64,16 +78,23 @@ def _sync_outer(section) -> None:
     section.scheduler.next_run = min(next_runs) if next_runs else datetime.now() + timedelta(days=1)
 
 
-def _summary(item) -> dict:
+def _last_run(item) -> tuple[datetime | None, str | None]:
+    if item.last_finished_run is not None:
+        return item.last_finished_run.finished_at, item.last_finished_run.result
+
+    # Older configs only have daily account checkpoints, not instance-level outcomes.
     accounts = item.normal.account_list
-    progress_times = [account.task_progress_time for account in accounts
-                      if account.task_progress_time.year > 2023]
-    progress_times.extend(account.last_complete_time for account in accounts
-                          if account.last_complete_time.year > 2023)
-    latest = max(progress_times) if progress_times else None
-    latest_failed = any(account.failed_task_names or account.unfinished_task_names
-                        for account in accounts if latest is not None
-                        and max(account.task_progress_time, account.last_complete_time) == latest)
+    latest = max((stamp for a in accounts for stamp in (a.task_progress_time, a.last_complete_time)
+                  if stamp.year > 2023), default=None)
+    if latest is None:
+        return None, None
+    failed = any(a.task_progress_time.date() == latest.date() and (a.failed_task_names or a.unfinished_task_names)
+                 for a in accounts)
+    return latest, "failed" if failed else "completed"
+
+
+def _summary(item) -> dict:
+    latest, result = _last_run(item)
     return {
         "id": item.instance_id,
         "name": item.name,
@@ -83,7 +104,7 @@ def _summary(item) -> dict:
         "account_count": len(item.normal.account_list),
         "task_count": sum(len(account.task_list) for account in item.normal.account_list),
         "last_run": latest.isoformat(sep=" ", timespec="seconds") if latest else None,
-        "last_result": "failed" if latest_failed else "completed" if latest else None,
+        "last_result": result,
     }
 
 
@@ -96,54 +117,39 @@ def list_instances(script_name: str):
 
 @multi_account_repeat_new_collection_app.put(BASE + "/settings")
 def set_settings(script_name: str, request: CollectionSettings):
-    section = _section(script_name)
-    section.share_runtime_records = request.share_runtime_records
-    _save(script_name, section)
-    return {"share_runtime_records": section.share_runtime_records}
+    def change(section):
+        section.share_runtime_records = request.share_runtime_records
+        return {"share_runtime_records": section.share_runtime_records}
+    return _edit(script_name, change)
 
 
 @multi_account_repeat_new_collection_app.post(BASE + "/instances")
 def create_instance(script_name: str, request: InstanceName):
-    section = _section(script_name)
-    try:
-        item = add_instance(section, request.name)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    _save(script_name, section)
-    return _summary(item)
+    return _summary(_edit(script_name, lambda section: add_instance(section, request.name)))
 
 
 @multi_account_repeat_new_collection_app.post(BASE + "/instances/{instance_id}/copy")
 def duplicate_instance(script_name: str, instance_id: str, request: InstanceName):
-    section = _section(script_name)
-    _instance(section, instance_id)
-    try:
-        item = copy_instance(section, instance_id, request.name)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    _save(script_name, section)
-    return _summary(item)
+    def change(section):
+        _instance(section, instance_id)
+        return copy_instance(section, instance_id, request.name)
+    return _summary(_edit(script_name, change))
 
 
 @multi_account_repeat_new_collection_app.put(BASE + "/instances/{instance_id}/name")
 def set_name(script_name: str, instance_id: str, request: InstanceName):
-    section = _section(script_name)
-    _instance(section, instance_id)
-    try:
-        item = rename_instance(section, instance_id, request.name)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    _save(script_name, section)
-    return _summary(item)
+    def change(section):
+        _instance(section, instance_id)
+        return rename_instance(section, instance_id, request.name)
+    return _summary(_edit(script_name, change))
 
 
 @multi_account_repeat_new_collection_app.delete(BASE + "/instances/{instance_id}")
 async def remove_instance(script_name: str, instance_id: str):
-    section = _section(script_name)
-    _instance(section, instance_id)
-    removed = delete_instance(section, instance_id)
-    _sync_outer(section)
-    _save(script_name, section)
+    def change(section):
+        _instance(section, instance_id)
+        return delete_instance(section, instance_id)
+    removed = _edit(script_name, change, sync_schedule=True)
     await _broadcast_schedule(script_name)
     return _summary(removed)
 
@@ -156,33 +162,33 @@ def get_scheduler(script_name: str, instance_id: str):
 
 @multi_account_repeat_new_collection_app.put(BASE + "/instances/{instance_id}/scheduler")
 async def set_scheduler(script_name: str, instance_id: str, request: InstanceSchedule):
-    section = _section(script_name)
-    item = _instance(section, instance_id)
-    item.normal.scheduler = request.scheduler
-    _sync_outer(section)
-    _save(script_name, section)
+    def change(section):
+        item = _instance(section, instance_id)
+        item.normal.scheduler = request.scheduler
+        return item
+    item = _edit(script_name, change, sync_schedule=True)
     await _broadcast_schedule(script_name)
     return _summary(item)
 
 
 @multi_account_repeat_new_collection_app.put(BASE + "/instances/{instance_id}/enable")
 async def set_enabled(script_name: str, instance_id: str, enabled: bool):
-    section = _section(script_name)
-    item = _instance(section, instance_id)
-    item.normal.scheduler.enable = enabled
-    _sync_outer(section)
-    _save(script_name, section)
+    def change(section):
+        item = _instance(section, instance_id)
+        item.normal.scheduler.enable = enabled
+        return item
+    item = _edit(script_name, change, sync_schedule=True)
     await _broadcast_schedule(script_name)
     return _summary(item)
 
 
 @multi_account_repeat_new_collection_app.post(BASE + "/instances/{instance_id}/quick-schedule")
 async def quick_schedule(script_name: str, instance_id: str, run_now: bool = True):
-    section = _section(script_name)
-    item = _instance(section, instance_id)
-    item.normal.scheduler.next_run = quick_schedule_next_run(item.normal.scheduler, run_now=run_now)
-    _sync_outer(section)
-    _save(script_name, section)
+    def change(section):
+        item = _instance(section, instance_id)
+        item.normal.scheduler.next_run = quick_schedule_next_run(item.normal.scheduler, run_now=run_now)
+        return item
+    item = _edit(script_name, change, sync_schedule=True)
     await _broadcast_schedule(script_name)
     return _summary(item)
 
@@ -191,9 +197,11 @@ async def _normal_instance_context(script_name: str, instance_id: str):
     # FastAPI's yield dependency restores context even if the endpoint fails.
     _instance(_section(script_name), instance_id)
     token = normal_routes._active_collection_instance.set(instance_id)
+    base_token = normal_routes._edit_base.set(None)
     try:
         yield
     finally:
+        normal_routes._edit_base.reset(base_token)
         normal_routes._active_collection_instance.reset(token)
 
 

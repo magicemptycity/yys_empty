@@ -47,15 +47,25 @@ def ensure_disabled_group_task(group: Any, task_name: str, factory: Callable[...
     return task
 
 
-def serialize_group(account: Any, group: Any, *, display_name: Callable[[str], str],
-                    next_run_for: Callable[[Any, Any, datetime], datetime | None],
-                    default_name: str, include_item_type: bool = False) -> dict:
-    now = datetime.now()
+def group_next_run(group):
+    return group.scheduler.next_run if group.scheduler.enable and group.task_names else None
+
+
+def group_sort_key(group, now: datetime) -> tuple:
+    next_run = group_next_run(group)
+    if next_run is not None and next_run <= now:
+        return (0, group.scheduler.priority, next_run)
+    return (1, next_run or datetime.max)
+
+
+def serialize_group(group: Any, *, display_name: Callable[[str], str], default_name: str,
+                    include_item_type: bool = False, summary: bool = False, now: datetime | None = None) -> dict:
+    now = now or datetime.now()
     today = group.task_progress_time.date() == now.date()
     completed = set(group.completed_task_names) if today else set()
     failed = set(group.failed_task_names) if today else set()
     unfinished = set(group.unfinished_task_names) if today else set()
-    next_run = next_run_for(account, group, now)
+    next_run = group_next_run(group)
     scheduler = group.scheduler
     data = {
         "batch_id": group.batch_id,
@@ -77,16 +87,24 @@ def serialize_group(account: Any, group: Any, *, display_name: Callable[[str], s
             "failed_task_list": str(group.failed_task_list),
             "unfinished_task_list": str(group.unfinished_task_list),
         },
-        "tasks": [{
+    }
+
+    def task_status(name):
+        return ("failed" if name in failed else "unfinished" if name in unfinished else
+                "completed" if name in completed else "pending")
+
+    if summary:
+        statuses = [task_status(task.task_name) for task in group.task_list if task.task_name and task.enable]
+        data.update(enabled_task_count=len(statuses), completed_task_count=statuses.count("completed"),
+                    failed_task_count=sum(status in {"failed", "unfinished"} for status in statuses))
+    else:
+        data["tasks"] = [{
             "task_name": task.task_name,
             "task_display_name": display_name(task.task_name),
             "enable": task.enable,
             "has_private_config": bool(task.private_config),
-            "status": ("failed" if task.task_name in failed else
-                       "unfinished" if task.task_name in unfinished else
-                       "completed" if task.task_name in completed else "pending"),
-        } for task in group.task_list if task.task_name],
-    }
+            "status": task_status(task.task_name),
+        } for task in group.task_list if task.task_name]
     if include_item_type:
         # Preserve the original orchestration response key order and metadata.
         data = {"batch_id": data.pop("batch_id"), "item_type": group.item_type, **data}

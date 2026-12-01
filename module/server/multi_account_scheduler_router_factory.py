@@ -9,6 +9,8 @@ from pydantic import BaseModel, ValidationError
 
 from module.config.model_overrides import model_with_field_overrides, model_with_group_overrides
 from module.config.utils import apply_random_week_schedule_edit, convert_to_underscore
+from module.server.multi_account_account_write_service import refresh_account_queue, remove_running_account, save_account_enabled
+from module.config.multi_account_scheduler import earliest_account_run
 from module.server.api_logger import ApiLoggingRoute
 from module.server.main_manager import mm
 from module.server.multi_account_feature_registry import MultiAccountFeature
@@ -84,42 +86,28 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
     router = APIRouter(route_class=ApiLoggingRoute)
 
 
-    def _section(script_name: str):
-        section = getattr(mm.config_cache(script_name).model, spec.section_attr, None)
+    def _section_from_model(model):
+        section = getattr(model, spec.section_attr, None)
         if section is None:
             raise HTTPException(status_code=404, detail=f"当前配置没有{spec.display_name}")
         return section
 
 
-    def _library(script_name: str):
-        library = getattr(mm.config_cache(script_name).model, "multi_account_shared_accounts", None)
+    def _section(script_name: str):
+        return _section_from_model(mm.config_cache(script_name).model)
+
+
+    def _library_from_model(model):
+        library = getattr(model, "multi_account_shared_accounts", None)
         if library is None:
             raise HTTPException(status_code=404, detail="当前配置没有公共账号库")
         return library
 
 
-    def _shared_account_enabled(script_name: str, account: Any) -> bool:
-        source = _library(script_name).find(account.public_account_identifier)
-        return bool(source is not None and source.enabled)
-
-
     def _refresh_outer_scheduler(script_name: str, section) -> None:
         """只使用真正可运行的账号计算外层任务唤醒时间。"""
-        next_runs = [
-            account.scheduler.next_run
-            for account in _accounts(section)
-            if (
-                account.is_valid()
-                and account.enabled
-                and account.scheduler.enable
-                and _shared_account_enabled(script_name, account)
-            )
-        ]
-        section.scheduler.next_run = (
-            min(next_runs).replace(microsecond=0)
-            if next_runs
-            else datetime.max.replace(microsecond=0)
-        )
+        target = earliest_account_run(section, mm.config_cache(script_name).model, "account_scheduler")
+        section.scheduler.next_run = (target or datetime.max).replace(microsecond=0)
 
 
     def _save(script_name: str, section) -> None:
@@ -252,7 +240,7 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
 
     @router.get(f'/{{script_name}}/{spec.api_prefix}/public-accounts')
     async def list_public_accounts(script_name: str):
-        library = _library(script_name)
+        library = _library_from_model(mm.config_cache(script_name).model)
         return {
             "accounts": [
                 {
@@ -270,13 +258,17 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
 
     @router.get(f'/{{script_name}}/{spec.api_prefix}/accounts')
     async def list_accounts(script_name: str):
-        section = _section(script_name)
+        model = mm.config_cache(script_name).model
+        accounts = _accounts(_section_from_model(model))
+        if not accounts:
+            return {"accounts": []}
+        shared = _library_from_model(model).enabled_by_identifier()
         now = datetime.now()
         rows = []
-        for index, account in enumerate(_accounts(section), start=1):
+        for index, account in enumerate(accounts, start=1):
             scheduler = _account_scheduler(account)
             next_run = scheduler.next_run
-            shared_enabled = _shared_account_enabled(script_name, account)
+            shared_enabled = shared.get(account.public_account_identifier.strip(), False)
             runnable = scheduler.enable and account.enabled and shared_enabled
             rows.append({
                 "index": index,
@@ -303,7 +295,7 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
     @router.post(f'/{{script_name}}/{spec.api_prefix}/accounts')
     async def add_account(script_name: str, public_account_identifier: str):
         section = _section(script_name)
-        source = _public_account(_library(script_name), public_account_identifier)
+        source = _public_account(_library_from_model(mm.config_cache(script_name).model), public_account_identifier)
         if any(item.public_account_identifier == source.identifier for item in section.account_list):
             return True
         account = spec.account_model()
@@ -317,11 +309,9 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
         return True
 
 
-    @router.delete(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}')
-    async def delete_account(script_name: str, account_index: int):
-        section = _section(script_name)
-        section.account_list.remove(_account(section, account_index))
-        _save(script_name, section)
+    @router.delete(f'/{{script_name}}/{spec.api_prefix}/accounts/by-identifier/remove')
+    async def delete_account(script_name: str, identifier: str):
+        remove_running_account(mm.config_cache(script_name), spec.feature, identifier)
         await _broadcast_overview(script_name)
         return True
 
@@ -388,12 +378,9 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
 
 
     @router.put(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}/account-enable')
-    async def set_account_local_enabled(script_name: str, account_index: int, enable: bool):
+    async def set_account_local_enabled(script_name: str, account_index: int, enable: bool, identifier: str | None = None):
         """切换任务新内的账号开关，不修改该账号 Scheduler 和禁止运行配置。"""
-        section = _section(script_name)
-        account = _account(section, account_index)
-        account.enabled = enable
-        _save(script_name, section)
+        save_account_enabled(mm.config_cache(script_name), spec.feature, account_index, enable, identifier)
         await _broadcast_overview(script_name)
         return True
 
@@ -409,12 +396,20 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
 
 
     @router.put(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}/quick-schedule')
-    async def quick_schedule_account(script_name: str, account_index: int, run_now: bool = True):
-        section = _section(script_name)
-        account = _account(section, account_index)
-        account.scheduler.next_run = _scheduler_next_run(account.scheduler, run_now=run_now)
-        setattr(account, spec.next_run_field, account.scheduler.next_run)
-        _save(script_name, section)
+    async def quick_schedule_account(script_name: str, account_index: int, run_now: bool = True, identifier: str | None = None):
+        def apply(section, model):
+            account = _account(section, account_index)
+            if identifier is not None and account.public_account_identifier.strip() != identifier.strip():
+                raise HTTPException(status_code=409, detail="账号位置已变化，请刷新后重试")
+            public = model.multi_account_shared_accounts.find(account.public_account_identifier)
+            if public is None or not public.enabled or not account.enabled or not account.scheduler.enable:
+                raise HTTPException(status_code=409, detail="账号或调度器已停用，请刷新后重试")
+            account.scheduler.next_run = _scheduler_next_run(account.scheduler, run_now=run_now)
+            setattr(account, spec.next_run_field, account.scheduler.next_run)
+            refresh_account_queue(section, model, spec.feature)
+            return section
+
+        mm.config_cache(script_name).update_selected_field(spec.section_attr, apply, with_model=True)
         await _broadcast_overview(script_name)
         return True
 

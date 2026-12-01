@@ -5,19 +5,20 @@ from datetime import datetime
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ValidationError
 
-from module.config.multi_account_task_progress import task_local_status_today
 from module.config.model_overrides import model_with_group_overrides
-from module.config.multi_account_scheduler import resolve_independent_scheduler, timed_next_run, set_timed_next_run, quick_schedule_next_run
+from module.config.multi_account_scheduler import set_timed_next_run, quick_schedule_next_run
 from module.config.utils import (
     convert_to_underscore,
 )
+from module.config.multi_account_scheduler import earliest_account_run
 from module.server.api_logger import ApiLoggingRoute
 from module.server.multi_account_schedule_commit import broadcast_schedule_overview, commit_schedule_change
-from module.server.multi_account_copy_service import copy_task_configuration
+from module.server.multi_account_copy_service import copy_timed_task_configuration
 from module.server.multi_account_account_write_service import (
     add_account as _add_account,
-    delete_account as _delete_account,
-    set_account_enabled as _set_account_enabled,
+    remove_running_account,
+    save_independent_task_copy,
+    save_account_enabled,
 )
 from module.server.multi_account_task_write_service import (
     add_task_entry as _add_task_entry,
@@ -30,8 +31,9 @@ from module.server.multi_account_independent_scheduler import (
 from module.server.multi_account_copy_router_factory import register_account_copy_route
 from module.server.multi_account_feature_registry import FEATURE_BY_KEY
 from module.server.multi_account_read_router_factory import register_account_read_routes, summarize_task_account
+from module.server.multi_account_schedule_views import account_rows, entry_scheduler, timed_account_view
 from module.server.main_manager import mm
-from module.server.multi_account_router_support import is_multi_account_task, runnable_account
+from module.server.multi_account_router_support import is_multi_account_task
 from module.server.multi_account_task_config_service import (
     apply_private_args as _apply_private_args,
     convert_argument as _convert_argument,
@@ -62,8 +64,10 @@ class CopyTimedAccountTasksRequest(BaseModel):
     overwrite_existing: bool = False
 
 
-def _section(script_name: str):
-    section = getattr(mm.config_cache(script_name).model, "multi_account_repeat_timed", None)
+def _section(script_name: str, *, model=None):
+    if model is None:
+        model = mm.config_cache(script_name).model
+    section = getattr(model, "multi_account_repeat_timed", None)
     if section is None:
         raise HTTPException(status_code=404, detail="当前配置没有多账号多任务定时")
     return section
@@ -90,8 +94,7 @@ def _entry_scheduler_enabled(script_name: str, entry: MultiAccountRepeatTimedTas
 
 
 def _entry_scheduler(script_name: str, entry: MultiAccountRepeatTimedTask):
-    task_config = getattr(mm.config_cache(script_name).model, convert_to_underscore(entry.task_name), None)
-    return resolve_independent_scheduler(getattr(task_config, "scheduler", None), entry)
+    return entry_scheduler(mm.config_cache(script_name).model, entry)
 
 
 def _scheduler_next_run(scheduler, *, run_now: bool) -> datetime:
@@ -100,18 +103,8 @@ def _scheduler_next_run(scheduler, *, run_now: bool) -> datetime:
 
 def _refresh_outer_scheduler(script_name: str, section) -> None:
     """保存前刷新外层任务时间，使其始终指向账号任务的最早时间。"""
-    next_runs = [
-        timed_next_run(entry)
-        for account in section.account_list
-        if runnable_account(script_name, account)
-        for entry in account.task_list
-        if _entry_scheduler_enabled(script_name, entry) and entry.task_name and timed_next_run(entry)
-    ]
-    section.scheduler.next_run = (
-        min(next_runs).replace(microsecond=0)
-        if next_runs
-        else datetime.max.replace(microsecond=0)
-    )
+    target = earliest_account_run(section, mm.config_cache(script_name).model, "timed")
+    section.scheduler.next_run = (target or datetime.max).replace(microsecond=0)
 
 
 def _save_timed_section(script_name: str, section) -> None:
@@ -172,25 +165,6 @@ def _ensure_disabled_task_entry(
 
 
 
-def _timed_task_overview_sort_key(
-    item: dict,
-    index: int,
-) -> tuple:
-    """OAS 总览顺序：到点任务按优先级，等待任务按 NextRun 升序。"""
-    next_run = item["next_run_value"]
-    if item["schedule_status"] == "pending":
-        return (0, item["priority"], next_run, index)
-    return (1, next_run, index)
-
-
-
-
-
-def _timed_task_status(task: MultiAccountRepeatTimedTask, now: datetime) -> str:
-    """Timed task status follows orchestration's task-local, today-only semantics."""
-    return task_local_status_today(task, now=now)
-
-
 def _default_private_config(script_name: str, task_name: str) -> dict:
     return _build_default_private_config(
         script_name, task_name, include_scheduler=True
@@ -198,85 +172,13 @@ def _default_private_config(script_name: str, task_name: str) -> dict:
 
 @multi_account_repeat_timed_app.get('/{script_name}/multi_account_repeat_timed/accounts')
 async def list_task_accounts(script_name: str, account_index: int | None = None, summary: bool = False):
-    section = _section(script_name)
-    accounts = []
-    for index, item in enumerate([entry for entry in section.account_list if entry.public_account_identifier.strip()], start=1):
-        if account_index is not None and index != account_index:
-            continue
-        account_runnable = runnable_account(script_name, item) if not summary else False
-        if summary:
-            now = datetime.now()
-            enabled_tasks = [task for task in item.task_list
-                             if task.task_name and _entry_scheduler_enabled(script_name, task)]
-            next_runs = [timed_next_run(task) for task in enabled_tasks]
-            due_count = sum(timed_next_run(task) <= now for task in enabled_tasks) if runnable_account(script_name, item) else 0
-            accounts.append({
-                "index": index,
-                "public_account_identifier": item.public_account_identifier,
-                "character": item.character,
-                "svr": item.svr,
-                "account": item.account,
-                "account_alias": item.account_alias,
-                "apple_or_android": item.apple_or_android,
-                "enabled": item.enabled,
-                "next_run": min(next_runs).isoformat(sep=" ", timespec="seconds") if next_runs else None,
-                "enabled_task_count": len(enabled_tasks),
-                "due_task_count": due_count,
-                "completed_task_count": sum(_timed_task_status(task, now) == "completed" for task in enabled_tasks),
-                "failed_task_count": sum(_timed_task_status(task, now) in {"failed", "unfinished"} for task in enabled_tasks),
-            })
-            continue
-        task_rows = []
-        now = datetime.now()
-        for task_index, task in enumerate(item.task_list):
-            if not task.task_name:
-                continue
-            scheduler = _entry_scheduler(script_name, task)
-            enabled = _entry_scheduler_enabled(script_name, task)
-            next_run = timed_next_run(task)
-            schedule_status = (
-                "pending" if account_runnable and enabled and next_run <= now else "waiting"
-            )
-            try:
-                priority = int(getattr(scheduler, "priority", 5))
-            except (TypeError, ValueError):
-                priority = 5
-            task_rows.append({
-                "task_name": task.task_name,
-                "task_display_name": _task_display_name(task.task_name),
-                "has_private_config": bool(task.private_config),
-                "enabled": enabled,
-                "next_run": next_run.isoformat(sep=" ", timespec="seconds"),
-                "next_run_value": next_run,
-                "priority": priority,
-                "schedule_status": schedule_status,
-                "task_progress": {
-                    "status": _timed_task_status(task, now),
-                    "task_progress_time": task.task_progress_time.isoformat(sep=" ", timespec="seconds"),
-                    "last_complete_time": task.last_complete_time.isoformat(sep=" ", timespec="seconds"),
-                },
-                "status": _timed_task_status(task, now),
-                "_index": task_index,
-            })
-        task_rows.sort(
-            key=lambda row: _timed_task_overview_sort_key(row, row["_index"])
-        )
-        for row in task_rows:
-            row.pop("next_run_value", None)
-            row.pop("priority", None)
-            row.pop("_index", None)
-        accounts.append({
-            "index": index,
-            "public_account_identifier": item.public_account_identifier,
-            "character": item.character,
-            "svr": item.svr,
-            "account": item.account,
-            "account_alias": item.account_alias,
-            "apple_or_android": item.apple_or_android,
-            "enabled": item.enabled,
-            "tasks": task_rows,
-        })
-    return {"accounts": accounts}
+    model = mm.config_cache(script_name).model
+    section = _section(script_name, model=model)
+    now = datetime.now()
+    return {"accounts": [
+        identity | timed_account_view(model, row, runnable, summary, now, _task_display_name)
+        for row, runnable, identity in account_rows(model, section, account_index)
+    ]}
 
 
 list_task_account_summaries, get_task_account = register_account_read_routes(
@@ -297,20 +199,17 @@ async def add_task_account(script_name: str, public_account_identifier: str):
 
 
 @multi_account_repeat_timed_app.put('/{script_name}/multi_account_repeat_timed/accounts/{account_index}/enable')
-async def set_task_account_enabled(script_name: str, account_index: int, enable: bool):
+async def set_task_account_enabled(script_name: str, account_index: int, enable: bool, identifier: str | None = None):
     """仅切换当前功能内的账号开关，保留该账号全部任务、调度和运行记录。"""
-    section = _section(script_name)
-    _set_account_enabled(section, account_index, enable)
-    _save_timed_section(script_name, section)
+    save_account_enabled(mm.config_cache(script_name), FEATURE_BY_KEY["multi_account_repeat_timed"],
+                         account_index, enable, identifier)
     await _broadcast_multi_account_overview(script_name)
     return True
 
 
-@multi_account_repeat_timed_app.delete('/{script_name}/multi_account_repeat_timed/accounts/{account_index}')
-async def delete_task_account(script_name: str, account_index: int):
-    section = _section(script_name)
-    _delete_account(section, account_index)
-    _save_timed_section(script_name, section)
+@multi_account_repeat_timed_app.delete('/{script_name}/multi_account_repeat_timed/accounts/by-identifier/remove')
+async def delete_task_account(script_name: str, identifier: str):
+    remove_running_account(mm.config_cache(script_name), FEATURE_BY_KEY["multi_account_repeat_timed"], identifier)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -496,8 +395,7 @@ async def copy_account_tasks_to_accounts(
                 item = MultiAccountRepeatTimedTask(task_name=entry.task_name)
                 target.task_list.append(item)
             item.task_name = entry.task_name
-            copy_task_configuration(entry, item)
-            set_timed_next_run(item, timed_next_run(entry))
+            copy_timed_task_configuration(entry, item)
             # Existing runtime state stays untouched; new items retain model defaults.
         copied[index] = [entry.task_name for entry in entries]
     await commit_schedule_change(
@@ -516,50 +414,9 @@ async def copy_private_args_to_accounts(
         task_name: str,
         target_account_indexes: str,
 ):
-    """复制当前账号该任务的私有覆盖配置，不复制任务状态与调度信息。"""
-    section = _section(script_name)
-    source_account = _task_account(section, account_index)
-    source_entry = _task_entry(source_account, task_name)
-    try:
-        target_indexes = {
-            int(item.strip())
-            for item in target_account_indexes.split(',')
-            if item.strip()
-        }
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="目标账号序号格式错误") from exc
-    if not target_indexes:
-        raise HTTPException(status_code=400, detail="请至少选择一个目标账号")
-
-    copied_count = 0
-    for target_index in target_indexes:
-        if target_index == account_index:
-            continue
-        target_account = _task_account(section, target_index)
-        target_entry = next(
-            (
-                entry
-                for entry in target_account.task_list
-                if convert_to_underscore(entry.task_name)
-                == convert_to_underscore(source_entry.task_name)
-            ),
-            None,
-        )
-        if target_entry is None:
-            # 目标账号未配置此任务时，先创建任务项，默认状态和调度时间不继承源账号。
-            target_entry = MultiAccountRepeatTimedTask(task_name=source_entry.task_name)
-            target_account.task_list.append(target_entry)
-        copied_config = copy.deepcopy(source_entry.private_config)
-        # 复制配置不覆盖目标账号原有的下次运行时间。
-        scheduler = copied_config.get("scheduler")
-        if isinstance(scheduler, dict):
-            scheduler["next_run"] = timed_next_run(target_entry).strftime("%Y-%m-%d %H:%M:%S")
-        target_entry.config_mode = source_entry.config_mode
-        target_entry.private_config = copied_config
-        copied_count += 1
-    if not copied_count:
-        raise HTTPException(status_code=400, detail="没有可复制的目标账号")
-    _save_timed_section(script_name, section)
+    """复制独立任务的配置来源、私有参数和完整调度器，不复制运行状态或记录。"""
+    save_independent_task_copy(mm.config_cache(script_name), FEATURE_BY_KEY["multi_account_repeat_timed"],
+                               account_index, task_name, target_account_indexes)
     await _broadcast_multi_account_overview(script_name)
     return True
 

@@ -11,8 +11,8 @@ from module.config.utils import convert_to_underscore
 from module.server.api_logger import ApiLoggingRoute
 from module.server.multi_account_account_write_service import (
     add_account as _add_account,
-    delete_account as _delete_account,
-    set_account_enabled as _set_account_enabled,
+    remove_running_account,
+    save_account_enabled,
 )
 from module.server.multi_account_task_write_service import (
     add_task_entry as _add_task_entry,
@@ -20,7 +20,9 @@ from module.server.multi_account_task_write_service import (
     validate_task_name as _validate_task_name,
 )
 from module.server.multi_account_task_list_service import reorder_enabled_tasks as _reorder_enabled_tasks
-from module.server.multi_account_progress_service import set_task_progress_status as _set_task_progress_status
+from module.server.multi_account_progress_service import (
+    editable_daily_progress, save_daily_task_status,
+)
 from module.server.multi_account_copy_router_factory import register_normal_account_copy_route
 from module.server.multi_account_normal_copy import CopyAccountTasksRequest
 from module.server.multi_account_feature_registry import FEATURE_BY_KEY
@@ -201,8 +203,7 @@ async def list_task_accounts(script_name: str, account_index: int | None = None,
         failed = set(item.failed_task_names)
         unfinished = set(item.unfinished_task_names)
         # 旧的完成清单可能来自昨天；只有当天记录过进度才用于页面状态。
-        progress_time = max(item.task_progress_time, item.last_complete_time)
-        progress_is_today = progress_time.date() == datetime.now().date()
+        progress_is_today = item.task_progress_time.date() == datetime.now().date()
         if summary:
             enabled_tasks = [task for task in item.task_list if task.task_name and task.enable]
             status = lambda task: (
@@ -222,11 +223,7 @@ async def list_task_accounts(script_name: str, account_index: int | None = None,
                 "enabled": item.enabled,
                 "last_complete_time": item.last_complete_time.isoformat(sep=" ", timespec="seconds"),
                 "task_progress_time": item.task_progress_time.isoformat(sep=" ", timespec="seconds"),
-                "task_progress": {
-                    "completed_task_list": str(item.completed_task_list),
-                    "failed_task_list": str(item.failed_task_list),
-                    "unfinished_task_list": str(item.unfinished_task_list),
-                },
+                "task_progress": editable_daily_progress(item, is_today=progress_is_today),
                 "enabled_task_count": len(enabled_tasks),
                 "completed_task_count": sum(status(task) == "completed" for task in enabled_tasks),
                 "failed_task_count": sum(status(task) in {"failed", "unfinished"} for task in enabled_tasks),
@@ -243,11 +240,7 @@ async def list_task_accounts(script_name: str, account_index: int | None = None,
             "enabled": item.enabled,
             "last_complete_time": item.last_complete_time.isoformat(sep=" ", timespec="seconds"),
             "task_progress_time": item.task_progress_time.isoformat(sep=" ", timespec="seconds"),
-            "task_progress": {
-                "completed_task_list": str(item.completed_task_list),
-                "failed_task_list": str(item.failed_task_list),
-                "unfinished_task_list": str(item.unfinished_task_list),
-            },
+            "task_progress": editable_daily_progress(item, is_today=progress_is_today),
             "tasks": [
                 {
                     "task_name": task.task_name,
@@ -284,19 +277,16 @@ async def add_task_account(script_name: str, public_account_identifier: str):
 
 
 @multi_account_cooperation_app.put('/{script_name}/multi_account_cooperation/accounts/{account_index}/enable')
-async def set_task_account_enabled(script_name: str, account_index: int, enable: bool):
+async def set_task_account_enabled(script_name: str, account_index: int, enable: bool, identifier: str | None = None):
     """仅切换当前功能内的账号开关，保留该账号全部任务、调度和运行记录。"""
-    section = _section(script_name)
-    _set_account_enabled(section, account_index, enable)
-    _save(script_name, multi_account_cooperation=section)
+    save_account_enabled(mm.config_cache(script_name), FEATURE_BY_KEY["multi_account_cooperation"],
+                         account_index, enable, identifier)
     return True
 
 
-@multi_account_cooperation_app.delete('/{script_name}/multi_account_cooperation/accounts/{account_index}')
-async def delete_task_account(script_name: str, account_index: int):
-    section = _section(script_name)
-    _delete_account(section, account_index)
-    _save(script_name, multi_account_cooperation=section)
+@multi_account_cooperation_app.delete('/{script_name}/multi_account_cooperation/accounts/by-identifier/remove')
+async def delete_task_account(script_name: str, identifier: str):
+    remove_running_account(mm.config_cache(script_name), FEATURE_BY_KEY["multi_account_cooperation"], identifier)
     return True
 
 
@@ -344,12 +334,8 @@ async def set_task_enable(script_name: str, account_index: int, task_name: str, 
 @multi_account_cooperation_app.put('/{script_name}/multi_account_cooperation/accounts/{account_index}/tasks/{task_name}/status')
 async def set_task_status(script_name: str, account_index: int, task_name: str, value: str):
     """Manually correct one normal-mode task's recovery status without touching its private config."""
-    section = _section(script_name)
-    account = _task_account(section, account_index)
-    entry = _task_entry(account, task_name)
-    _set_task_progress_status(account, entry.task_name, value, _task_display_name)
-    reconcile_normal_account_completion(account)
-    _save(script_name, multi_account_cooperation=section)
+    save_daily_task_status(mm.config_cache(script_name), FEATURE_BY_KEY["multi_account_cooperation"],
+                          account_index, task_name, value, _task_display_name)
     return True
 
 

@@ -8,15 +8,16 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ValidationError
 
 from module.config.model_overrides import model_with_group_overrides
-from module.config.utils import apply_random_week_schedule_edit, convert_to_underscore
+from module.config.utils import convert_to_underscore
 from module.config.multi_account_scheduler import quick_schedule_next_run
+from module.config.multi_account_scheduler import earliest_account_run
 from module.server.api_logger import ApiLoggingRoute
 from module.server.multi_account_schedule_commit import broadcast_schedule_overview, commit_schedule_change
 from module.server.multi_account_copy_service import copy_group_configuration, copy_task_configuration
 from module.server.multi_account_account_write_service import (
     add_account as _add_account,
-    delete_account as _delete_account,
-    set_account_enabled as _set_account_enabled,
+    remove_running_account,
+    save_account_enabled,
 )
 from module.server.multi_account_task_write_service import (
     add_task_entry as _add_task_entry,
@@ -29,7 +30,7 @@ from module.server.multi_account_task_list_service import (
     set_entry_enabled as _set_entry_enabled,
 )
 from module.server.multi_account_progress_service import (
-    set_task_progress_status as _set_task_progress_status, settle_completed_group,
+    save_daily_task_status,
 )
 from module.server.multi_account_group_adapter import (
     ensure_disabled_group_task as _ensure_group_task,
@@ -38,12 +39,15 @@ from module.server.multi_account_group_adapter import (
     require_group_task as _require_group_task,
     serialize_group as _serialize_group_batch,
 )
-from module.server.multi_account_schedule_summary import schedule_item_metrics
+from module.server.multi_account_group_schedule import (
+    edit_group_scheduler_arg, group_scheduler_args, save_group_feature_public_arg, set_group_run_time, set_group_schedule,
+)
+from module.server.multi_account_schedule_views import account_rows, group_account_view
 from module.server.multi_account_copy_router_factory import register_account_copy_route
 from module.server.multi_account_feature_registry import FEATURE_BY_KEY
 from module.server.multi_account_read_router_factory import register_account_read_routes, summarize_group_account
 from module.server.main_manager import mm
-from module.server.multi_account_router_support import is_multi_account_task, runnable_account
+from module.server.multi_account_router_support import is_multi_account_task
 from module.server.multi_account_task_config_service import (
     apply_private_args as _apply_private_args,
     convert_argument as _convert_argument,
@@ -63,7 +67,7 @@ from tasks.MultiAccountTaskOrchestration.config import (
     MultiAccountRepeatNewFixedTimeBatchTask,
     MultiAccountRepeatNewTask,
 )
-from tasks.Component.config_scheduler import ScheduleMode, Scheduler
+from tasks.Component.config_scheduler import Scheduler
 from tasks.MultiAccountTaskOrchestration.task_name_resolver import TASK_NAME_ALIASES, TaskNameResolver
 
 
@@ -76,8 +80,10 @@ class CopyFixedAccountGroupsRequest(BaseModel):
     overwrite_existing: bool = False
 
 
-def _section(script_name: str):
-    section = getattr(mm.config_cache(script_name).model, "multi_account_repeat_new_fixed", None)
+def _section(script_name: str, *, model=None):
+    if model is None:
+        model = mm.config_cache(script_name).model
+    section = getattr(model, "multi_account_repeat_new_fixed", None)
     if section is None:
         raise HTTPException(status_code=404, detail="当前配置没有多账号多任务新")
     return section
@@ -134,14 +140,7 @@ def _scheduler_next_run(scheduler: Scheduler, *, run_now: bool) -> datetime:
 
 
 def _fixed_batch_target(script_name: str, section) -> datetime | None:
-    targets = [
-        batch.scheduler.next_run
-        for account in section.account_list
-        if runnable_account(script_name, account)
-        for batch in account.fixed_time_batch_list
-        if batch.scheduler.enable and batch.task_names
-    ]
-    return min(targets) if targets else None
+    return earliest_account_run(section, mm.config_cache(script_name).model, "fixed_group")
 
 
 def _refresh_fixed_batch_next_run(batch: MultiAccountRepeatNewFixedTimeBatch, *, now: datetime | None = None, force: bool = False) -> None:
@@ -161,30 +160,8 @@ def refresh_fixed_time_scheduler(script_name: str, section) -> None:
     )
 
 
-def _fixed_batch_next_run(account: MultiAccountRepeatNewAccount, batch: MultiAccountRepeatNewFixedTimeBatch, now: datetime | None = None) -> datetime | None:
-    if not batch.scheduler.enable or not batch.task_names:
-        return None
-    return batch.scheduler.next_run
-
-
-def _fixed_batch_overview_sort_key(account: MultiAccountRepeatNewAccount, batch: MultiAccountRepeatNewFixedTimeBatch, index: int, now: datetime) -> tuple:
-    next_run = _fixed_batch_next_run(account, batch, now)
-    if next_run is not None and next_run <= now:
-        return (0, batch.scheduler.priority, next_run, index)
-    return (1, next_run or datetime.max, index)
-
-
-def _fixed_batch_scheduler(account: MultiAccountRepeatNewAccount, batch: MultiAccountRepeatNewFixedTimeBatch) -> Scheduler:
-    return batch.scheduler
-
-
-def _apply_fixed_batch_scheduler(batch: MultiAccountRepeatNewFixedTimeBatch, scheduler: Scheduler) -> None:
-    batch.scheduler = scheduler
-
-
-def _serialize_fixed_batch(account: MultiAccountRepeatNewAccount, batch: MultiAccountRepeatNewFixedTimeBatch) -> dict:
-    return _serialize_group_batch(account, batch, display_name=_task_display_name,
-                                  next_run_for=_fixed_batch_next_run, default_name='固定时间特殊任务',
+def _serialize_fixed_batch(batch):
+    return _serialize_group_batch(batch, display_name=_task_display_name, default_name="固定时间特殊任务",
                                   include_item_type=False)
 
 
@@ -227,99 +204,14 @@ def _default_private_config(script_name: str, task_name: str) -> dict:
 
 @multi_account_repeat_new_fixed_app.get('/{script_name}/multi_account_repeat_new_fixed/accounts')
 async def list_task_accounts(script_name: str, account_index: int | None = None, summary: bool = False):
-    section = _section(script_name)
-    accounts = []
-    for index, item in enumerate([entry for entry in section.account_list if entry.public_account_identifier.strip()], start=1):
-        if account_index is not None and index != account_index:
-            continue
-        if summary:
-            batches = []
-            total = completed_count = failed_count = 0
-            now = datetime.now()
-            for _, batch in sorted(
-                enumerate(item.fixed_time_batch_list),
-                key=lambda indexed: _fixed_batch_overview_sort_key(item, indexed[1], indexed[0], now),
-            ):
-                scheduler = batch.scheduler
-                next_run = _fixed_batch_next_run(item, batch, now)
-                today = batch.task_progress_time.date() == now.date()
-                done = set(batch.completed_task_names) if today else set()
-                failed = set(batch.failed_task_names) if today else set()
-                unfinished = set(batch.unfinished_task_names) if today else set()
-                enabled_tasks = [task for task in batch.task_list if task.task_name and task.enable]
-                count = len(enabled_tasks)
-                complete = sum(task.task_name in done and task.task_name not in failed and task.task_name not in unfinished for task in enabled_tasks)
-                abnormal = sum(task.task_name in failed or task.task_name in unfinished for task in enabled_tasks)
-                if scheduler.enable:
-                    total += count
-                    completed_count += complete
-                    failed_count += abnormal
-                batches.append({
-                    "batch_id": batch.batch_id,
-                    "name": batch.name or "固定时间特殊任务",
-                    "enable": scheduler.enable,
-                    "run_time": scheduler.server_update.strftime("%H:%M"),
-                    "schedule_mode": getattr(scheduler.schedule_mode, "value", scheduler.schedule_mode),
-                    "interval_days": scheduler.delay_date,
-                    "weekdays": scheduler.weekdays,
-                    "random_week_days": scheduler.random_week_days,
-                    "last_complete_time": batch.last_complete_time.isoformat(sep=" ", timespec="seconds"),
-                    "task_progress_time": batch.task_progress_time.isoformat(sep=" ", timespec="seconds"),
-                    "next_run": next_run.isoformat(sep=" ", timespec="seconds") if next_run else None,
-                    "due": bool(next_run and next_run <= now),
-                    "schedule_status": "pending" if next_run and next_run <= now else "waiting",
-                    "priority": scheduler.priority,
-                    "task_progress": {
-                        "completed_task_list": str(batch.completed_task_list),
-                        "failed_task_list": str(batch.failed_task_list),
-                        "unfinished_task_list": str(batch.unfinished_task_list),
-                    },
-                    "enabled_task_count": count,
-                    "completed_task_count": complete,
-                    "failed_task_count": abnormal,
-                })
-            accounts.append({
-                "index": index,
-                "public_account_identifier": item.public_account_identifier,
-                "character": item.character,
-                "svr": item.svr,
-                "account": item.account,
-                "account_alias": item.account_alias,
-                "apple_or_android": item.apple_or_android,
-                "enabled": item.enabled,
-                "fixed_time_batches": batches,
-                "enabled_task_count": total,
-                "completed_task_count": completed_count,
-                "failed_task_count": failed_count,
-                **schedule_item_metrics(batches, runnable=runnable_account(script_name, item), now=now),
-            })
-            continue
-        accounts.append({
-            "index": index,
-            "public_account_identifier": item.public_account_identifier,
-            "character": item.character,
-            "svr": item.svr,
-            "account": item.account,
-            "account_alias": item.account_alias,
-            "apple_or_android": item.apple_or_android,
-            "enabled": item.enabled,
-            # 固定时间版只读取每个时间段内的任务；普通 task_list 仅为旧配置兼容保留。
-            "fixed_time_batches": [
-                _serialize_fixed_batch(item, batch)
-                for _, batch in sorted(
-                    enumerate(item.fixed_time_batch_list),
-                    key=lambda indexed: _fixed_batch_overview_sort_key(
-                        item,
-                        indexed[1],
-                        indexed[0],
-                        datetime.now(),
-                    ),
-                )
-            ],
-        })
-    # 旧配置首次打开时会补齐各时间段的 Scheduler.NextRun，之后与 OAS 实例一样持久化更新。
-    _save(script_name, multi_account_repeat_new_fixed=section)
-    return {"accounts": accounts}
+    model = mm.config_cache(script_name).model
+    section = _section(script_name, model=model)
+    now = datetime.now()
+    return {"accounts": [
+        identity | group_account_view(model, row, runnable, summary, now, _task_display_name,
+                                     mixed=False, default_name="固定时间特殊任务")
+        for row, runnable, identity in account_rows(model, section, account_index)
+    ]}
 
 
 list_task_account_summaries, get_task_account = register_account_read_routes(
@@ -341,22 +233,17 @@ async def add_task_account(script_name: str, public_account_identifier: str):
 
 
 @multi_account_repeat_new_fixed_app.put('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/enable')
-async def set_task_account_enabled(script_name: str, account_index: int, enable: bool):
+async def set_task_account_enabled(script_name: str, account_index: int, enable: bool, identifier: str | None = None):
     """仅切换当前功能内的账号开关，保留该账号全部任务、调度和运行记录。"""
-    section = _section(script_name)
-    _set_account_enabled(section, account_index, enable)
-    refresh_fixed_time_scheduler(script_name, section)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+    save_account_enabled(mm.config_cache(script_name), FEATURE_BY_KEY["multi_account_repeat_new_fixed"],
+                         account_index, enable, identifier)
     await _broadcast_multi_account_overview(script_name)
     return True
 
 
-@multi_account_repeat_new_fixed_app.delete('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}')
-async def delete_task_account(script_name: str, account_index: int):
-    section = _section(script_name)
-    _delete_account(section, account_index)
-    refresh_fixed_time_scheduler(script_name, section)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+@multi_account_repeat_new_fixed_app.delete('/{script_name}/multi_account_repeat_new_fixed/accounts/by-identifier/remove')
+async def delete_task_account(script_name: str, identifier: str):
+    remove_running_account(mm.config_cache(script_name), FEATURE_BY_KEY["multi_account_repeat_new_fixed"], identifier)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -433,7 +320,7 @@ async def add_fixed_time_batch(
     refresh_fixed_time_scheduler(script_name, section)
     _save(script_name, multi_account_repeat_new_fixed=section)
     await _broadcast_multi_account_overview(script_name)
-    return _serialize_fixed_batch(account, batch)
+    return _serialize_fixed_batch(batch)
 
 
 @multi_account_repeat_new_fixed_app.delete('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/fixed-time-batches/{batch_id}')
@@ -547,12 +434,8 @@ async def set_fixed_time_batch_enable(script_name: str, account_index: int, batc
 @multi_account_repeat_new_fixed_app.put('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/fixed-time-batches/{batch_id}/run-time')
 async def set_fixed_time_batch_run_time(script_name: str, account_index: int, batch_id: str, value: str):
     section = _section(script_name)
-    try:
-        batch = _batch(_task_account(section, account_index), batch_id)
-        batch.scheduler.server_update = time.fromisoformat(value)
-        batch.scheduler.next_run = _scheduler_next_run(batch.scheduler, run_now=False)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="运行时间格式错误，应为 HH:MM") from exc
+    batch = _batch(_task_account(section, account_index), batch_id)
+    set_group_run_time(batch.scheduler, value)
     refresh_fixed_time_scheduler(script_name, section)
     _save(script_name, multi_account_repeat_new_fixed=section)
     await _broadcast_multi_account_overview(script_name)
@@ -572,45 +455,8 @@ async def set_fixed_time_batch_schedule(
 ):
     """一次性更新时间段的时间和运行周期。"""
     section = _section(script_name)
-    try:
-        parsed_time = time.fromisoformat(run_time)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="运行时间格式错误，应为 HH:MM") from exc
-    mode = schedule_mode.strip().lower()
-    if mode not in {"daily", "interval", "weekday", "random_week"}:
-        raise HTTPException(status_code=400, detail="运行周期只能是每天、间隔天数、指定星期或每周随机")
-    if not 1 <= interval_days <= 365:
-        raise HTTPException(status_code=400, detail="间隔天数必须在 1 到 365 之间")
-    try:
-        parsed_weekdays = sorted({
-            int(item.strip())
-            for item in weekdays.split(",")
-            if item.strip()
-        })
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="星期格式错误") from exc
-    if any(day < 1 or day > 7 for day in parsed_weekdays):
-        raise HTTPException(status_code=400, detail="星期只能选择周一到周日")
-    if mode in {"weekday", "random_week"} and not parsed_weekdays:
-        raise HTTPException(status_code=400, detail="指定星期或每周随机至少选择一天")
-
     batch = _batch(_task_account(section, account_index), batch_id)
-    scheduler = batch.scheduler
-    scheduler.server_update = parsed_time
-    if not 1 <= random_week_days <= len(parsed_weekdays or list(range(1, 8))):
-        raise HTTPException(status_code=400, detail="随机运行天数不能超过候选星期数量")
-    scheduler.schedule_mode = (
-        ScheduleMode.RANDOM_WEEK if mode == "random_week"
-        else ScheduleMode.WEEKDAY if mode == "weekday"
-        else ScheduleMode.INTERVAL
-    )
-    scheduler.delay_date = interval_days
-    scheduler.weekdays = parsed_weekdays or list(range(1, 8))
-    scheduler.random_week_days = random_week_days
-    scheduler.random_week_key = ""
-    scheduler.random_weekdays = []
-    scheduler.random_week_rule = ""
-    scheduler.next_run = _scheduler_next_run(scheduler, run_now=False)
+    set_group_schedule(batch.scheduler, run_time, schedule_mode, interval_days, weekdays, random_week_days)
     refresh_fixed_time_scheduler(script_name, section)
     _save(script_name, multi_account_repeat_new_fixed=section)
     await _broadcast_multi_account_overview(script_name)
@@ -622,13 +468,7 @@ async def get_fixed_time_batch_scheduler_args(script_name: str, account_index: i
     """直接返回特殊任务持有的原生 OAS Scheduler 表单数据。"""
     account = _task_account(_section(script_name), account_index)
     batch = _batch(account, batch_id)
-    # 固定时间段完整复用 OAS 原生 Scheduler 的所有字段。
-    allowed = {"enable", "next_run", "priority", "success_interval", "failure_interval", "server_update", "schedule_mode", "delay_date", "weekdays", "random_week_days", "float_time"}
-    arguments = [
-        item for item in _serialize_group(_fixed_batch_scheduler(account, batch))
-        if item.get("name") in allowed
-    ]
-    return {"scheduler": arguments}
+    return group_scheduler_args(batch.scheduler)
 
 
 @multi_account_repeat_new_fixed_app.put('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/fixed-time-batches/{batch_id}/scheduler/{argument}/value')
@@ -644,22 +484,7 @@ async def set_fixed_time_batch_scheduler_arg(
     section = _section(script_name)
     account = _task_account(section, account_index)
     batch = _batch(account, batch_id)
-    argument_name = convert_to_underscore(argument)
-    allowed = {"enable", "next_run", "priority", "success_interval", "failure_interval", "server_update", "schedule_mode", "delay_date", "weekdays", "random_week_days", "float_time"}
-    if argument_name not in allowed:
-        raise HTTPException(status_code=400, detail="该时间段不支持修改此调度器参数")
-    try:
-        scheduler_data = _fixed_batch_scheduler(account, batch).model_dump(mode="json")
-        scheduler_data[argument_name] = _convert_argument(types, value)
-        scheduler = Scheduler.model_validate(scheduler_data)
-        apply_random_week_schedule_edit(
-            scheduler, argument_name, getattr(scheduler, argument_name)
-        )
-        if argument_name in {"schedule_mode", "weekdays", "random_week_days", "random_weekdays"}:
-            scheduler.next_run = _scheduler_next_run(scheduler, run_now=False)
-        _apply_fixed_batch_scheduler(batch, scheduler)
-    except (ValidationError, ValueError, TypeError) as exc:
-        raise HTTPException(status_code=400, detail=f"特殊任务调度器参数无效：{exc}") from exc
+    edit_group_scheduler_arg(batch, argument, types, value, initialize_on_enable=False)
     refresh_fixed_time_scheduler(script_name, section)
     _save(script_name, multi_account_repeat_new_fixed=section)
     await _broadcast_multi_account_overview(script_name)
@@ -715,14 +540,8 @@ async def reorder_fixed_time_batch_tasks(script_name: str, account_index: int, b
 
 @multi_account_repeat_new_fixed_app.put('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/fixed-time-batches/{batch_id}/tasks/{task_name}/status')
 async def set_fixed_time_batch_task_status(script_name: str, account_index: int, batch_id: str, task_name: str, value: str):
-    section = _section(script_name)
-    batch = _batch(_task_account(section, account_index), batch_id)
-    entry = _batch_task_entry(batch, task_name)
-    _set_task_progress_status(batch, entry.task_name, value, _task_display_name)
-    if value.strip().lower() == "completed":
-        settle_completed_group(batch)
-    refresh_fixed_time_scheduler(script_name, section)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+    save_daily_task_status(mm.config_cache(script_name), FEATURE_BY_KEY["multi_account_repeat_new_fixed"],
+                          account_index, task_name, value, _task_display_name, batch_id=batch_id)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -866,18 +685,7 @@ async def get_public_args(script_name: str):
 
 @multi_account_repeat_new_fixed_app.put('/{script_name}/multi_account_repeat_new_fixed/public-args/{group}/{argument}/value')
 async def set_public_arg(script_name: str, group: str, argument: str, types: str, value):
-    section = _section(script_name)
-    group_name = convert_to_underscore(group)
-    if group_name not in {"scheduler", "multi_account_repeat_new_config"}:
-        raise HTTPException(status_code=400, detail="不支持修改该公共配置")
-    candidate = copy.deepcopy(section)
-    try:
-        candidate = model_with_group_overrides(candidate, {
-            group_name: {argument: _convert_argument(types, value)},
-        })
-    except (ValidationError, ValueError, TypeError) as exc:
-        raise HTTPException(status_code=400, detail=f"公共参数无效：{exc}") from exc
-    _save(script_name, multi_account_repeat_new_fixed=candidate)
+    save_group_feature_public_arg(mm.config_cache(script_name), "multi_account_repeat_new_fixed", group, argument, types, value)
     await _broadcast_multi_account_overview(script_name)
     return True
 
