@@ -3,7 +3,9 @@ import importlib.util
 import re
 import random
 from hashlib import sha256
-from datetime import datetime, time, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
+from enum import Enum
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -16,18 +18,20 @@ from module.exception import (
     TaskEnd,
 )
 from module.logger import logger
-from module.config.account_task_schedule import AccountTaskScheduleMixin
+from module.config.account_task_schedule import AccountTaskScheduleMixin, next_run_from_scheduler
 from pydantic import BaseModel, ValidationError
 from module.config.multi_account_task_progress import (
-    set_task_local_status, settle_completed_group, normal_completed_today,
+    checkpoint_daily_outcome, daily_task_plan, set_task_local_status, settle_completed_group,
     reconcile_normal_account_completion,
 )
-from module.config.model_overrides import model_with_group_overrides
-from module.config.multi_account_scheduler import resolve_independent_scheduler
+from module.config.account_run_config import AccountRunConfig
+from module.config.multi_account_scheduler import earliest_account_run, resolve_independent_scheduler
 from module.config.multi_account_task_source import effective_task_config, uses_private_config
 from module.config.utils import convert_to_underscore, parse_next_server_schedule
 from tasks.MultiAccountTaskOrchestration.task_name_resolver import TaskNameResolver
 from tasks.Restart.server_update import build_server_update_delay_target, is_server_update_window
+from tasks.Component.MultiAccount.multi_account_config import find_account
+from tasks.Component.MultiAccount.run_checkpoint import save_checkpoint, snapshot
 from tasks.Component.MultiAccount.multi_account_priority import MultiAccountPriorityMixin
 from tasks.Component.MultiAccount.shared_public_accounts import SharedPublicAccounts
 from tasks.Component.SwitchAccount.assets import SwitchAccountAssets
@@ -38,10 +42,30 @@ from tasks.MultiAccountTaskOrchestration.config import (
     MultiAccountTaskOrchestration,
     MultiAccountRepeatNewAccount,
     MultiAccountRepeatNewFixedTimeBatch,
-    MultiAccountRepeatNewFixedTimeBatchProgress,
     MultiAccountRepeatNewFixedTimeBatchTask,
     MultiAccountRepeatNewTask,
 )
+
+
+class _GroupFailureNotice(Enum):
+    DEFERRED = 'deferred'
+    SENT = 'sent'
+
+
+@dataclass(frozen=True)
+class _GroupRerun:
+    # In-memory ticket for this pass only. The real failure schedule stays on disk
+    # so interruption is safe and a later manual reschedule always wins.
+    day: date
+    failure_next_run: datetime
+    names: tuple[str, ...]
+    # The switch can turn on after an earlier member has already reported exhaustion.
+    already_notified: frozenset[str]
+
+    def matches(self, batch):
+        return (batch is not None and batch.scheduler.enable
+                and batch.scheduler.next_run == self.failure_next_run
+                and batch.task_progress_time.date() == self.day == datetime.now().date())
 
 
 class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, MultiAccountRepeatNewAssets, SwitchAccountAssets):
@@ -52,6 +76,7 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
     priority_config_attr: ClassVar[str] = "multi_account_repeat_new_config"
     fade_conf: MultiAccountTaskOrchestration = None
     overview_kind: ClassVar[str] = "orchestration"
+    queue_mode: ClassVar[str] = "orchestration"
     task_retry_limit: ClassVar[int] = 3
     task_display_names: ClassVar[dict[str, str]] = {
         "MultiAccountTaskOrchestration": "多账号任务编排",
@@ -70,7 +95,7 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
 
     def run(self):
         logger.hr(self._current_task_display_name(), 1)
-        self.fade_conf = getattr(self.config, self.multi_account_config_attr)
+        self._load_account_plan()
         self._account_scope = getattr(self, "current_account_info", None)
         # 普通列表和混合版进入账号前统一拦截维护时间，避免切号后才发现停服。
         if self._delay_for_server_update_before_accounts():
@@ -87,7 +112,8 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
 
         for account_index, account_info in enumerate(self.fade_conf.account_list):
             self._yield_to_higher_priority_task()
-            if not self._prepare_runnable_account(account_info, log_skip=True):
+            live = self._prepare_runnable_account(account_info, log_skip=True)
+            if live is None:
                 continue
             self._publish_multi_account_overview(
                 self.overview_kind, {"account_index": account_index + 1}
@@ -95,28 +121,17 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
             logger.hr(f"处理账号 {account_info.character}-{account_info.svr}", 2)
             logger.info("开始处理账号 %s-%s", account_info.character, account_info.svr)
 
-            progress_is_today = account_info.task_progress_time.date() == datetime.now().date()
-            failed_task_names = account_info.failed_task_names if progress_is_today else []
-            unfinished_task_names = account_info.unfinished_task_names if progress_is_today else []
-            if not failed_task_names and not unfinished_task_names:
-                # Covers a previously saved all-completed list that was never settled.
-                if progress_is_today and set(account_info.task_names).issubset(normal_completed_today(account_info)) and account_info.task_names:
-                    if reconcile_normal_account_completion(account_info):
-                        self._save_repeat_config()
-                last_complete_time = account_info.last_complete_time
-                now = datetime.now()
-                if last_complete_time.date() == now.date():
-                    logger.warning(
-                        "%s-%s 今天已经执行过，跳过本次任务",
-                        account_info.character,
-                        account_info.svr,
-                    )
-                    continue
-
-            # 账号可能在本轮排队期间被全局停用；切号前再确认一次。
-            if not self._is_function_account_enabled(account_info, log_skip=True):
+            now = datetime.now()
+            completed_task_names, _, task_names = daily_task_plan(live, now=now)
+            if not task_names:
+                if completed_task_names and (live.last_complete_time.date() != now.date()
+                                             or live.failed_task_names or live.unfinished_task_names):
+                    self._run_daily_tasks(account_info, account_info, [])
                 continue
-            if not self._is_shared_account_enabled(account_info, log_skip=True):
+            if self._skip_by_completion_time(live, now):
+                continue
+
+            if not self._prepare_runnable_account(account_info, log_skip=True):
                 continue
             if not self._switch_account(account_info):
                 overall_failed = True
@@ -128,87 +143,8 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
                 self._push_error_notification(account_info, "切换账号", getattr(self, "_last_switch_error", None))
                 continue
 
-            task_names = self._get_task_names_to_run(
-                account_info,
-                failed_task_names,
-                unfinished_task_names,
-            )
-            # 清除已从任务列表移除的旧记录后，重新读取状态，避免旧失败项阻止账号完成。
-            failed_task_names = account_info.failed_task_names
-            unfinished_task_names = account_info.unfinished_task_names
-            if not task_names:
-                logger.warning(
-                    "%s-%s 没有配置需要执行的任务",
-                    account_info.character,
-                    account_info.svr,
-                )
-                self._save_task_progress(account_info, [], [], [])
-                continue
-
-            # 成功、失败和未完成状态分别保存。中断时只会保留当前项及其后的未完成项。
-            remaining_failed_task_names = list(dict.fromkeys(failed_task_names))
-            completed_task_names = [name for name in account_info.task_names
-                                    if name in normal_completed_today(account_info)]
-
-            for task_index, task_name in enumerate(task_names):
-                # 在真正开始前持久化检查点；外部停止、强制退出或人工接管时可从当前项恢复。
-                self._save_task_progress(
-                    account_info,
-                    completed_task_names,
-                    remaining_failed_task_names,
-                    task_names[task_index:],
-                )
-                task_entry = self._get_task_entry(account_info, task_name)
-                if self._run_task_with_retry(account_info, task_name, task_entry):
-                    remaining_failed_task_names = [
-                        failed_task
-                        for failed_task in remaining_failed_task_names
-                        if failed_task != task_name
-                    ]
-                    if task_name not in completed_task_names:
-                        completed_task_names.append(task_name)
-                    # 当前项成功后，与下一项检查点一起提交，避免交接时重复执行。
-                    self._save_task_progress(
-                        account_info,
-                        completed_task_names,
-                        remaining_failed_task_names,
-                        task_names[task_index + 1:],
-                    )
-                    continue
-
-                if task_name not in remaining_failed_task_names:
-                    remaining_failed_task_names.append(task_name)
-                completed_task_names = [
-                    completed_task
-                    for completed_task in completed_task_names
-                    if completed_task != task_name
-                ]
-                # 失败已经有明确结果，不再属于“中断未完成”；仅后续未开始任务保留检查点。
-                self._save_task_progress(
-                    account_info,
-                    completed_task_names,
-                    remaining_failed_task_names,
-                    task_names[task_index + 1:],
-                )
+            if self._run_daily_tasks(account_info, account_info, task_names) is False:
                 overall_failed = True
-
-            if remaining_failed_task_names:
-                self._save_task_progress(
-                    account_info,
-                    completed_task_names,
-                    remaining_failed_task_names,
-                    [],
-                )
-                continue
-
-            # 整个账号本轮完成时，成功清单按当前任务列表归一，失败/中断清单清空。
-            self.fade_conf.update_account_login_history(account_info)
-            self._save_task_progress(
-                account_info,
-                account_info.task_names,
-                [],
-                [],
-            )
 
         # 账号状态已逐项保存，清除活动账号并通知页面重新读取最终状态。
         self._publish_multi_account_overview(self.overview_kind, None)
@@ -274,43 +210,19 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
         return [batch for batch in account_info.fixed_time_batch_list if batch.scheduler.enable and batch.task_names]
 
     @staticmethod
-    def _batch_progress_for_today(batch: MultiAccountRepeatNewFixedTimeBatch) -> MultiAccountRepeatNewFixedTimeBatchProgress:
-        if batch.task_progress_time.date() != datetime.now().date():
-            return MultiAccountRepeatNewFixedTimeBatchProgress()
-        return MultiAccountRepeatNewFixedTimeBatchProgress(
-            progress_time=batch.task_progress_time,
-            completed_task_list=batch.completed_task_list,
-            failed_task_list=batch.failed_task_list,
-            unfinished_task_list=batch.unfinished_task_list,
+    def _skip_by_completion_time(owner, now: datetime) -> bool:
+        # 手动设置今日完成仍可跳过；今日有失败/中断记录时则按启用清单恢复。
+        return owner.last_complete_time.date() == now.date() and (
+            owner.task_progress_time.date() != now.date()
+            or not (owner.failed_task_names or owner.unfinished_task_names)
         )
 
     def _fixed_batch_task_names_to_run(self, batch: MultiAccountRepeatNewFixedTimeBatch) -> list[str]:
-        """恢复该顺序任务组自己的失败/中断项，已完成项不重复运行。"""
-        configured = batch.task_names
-        progress = self._batch_progress_for_today(batch)
-        recovery = set(progress.failed_task_names) | set(progress.unfinished_task_names)
-        if recovery:
-            return [name for name in configured if name in recovery]
-        if batch.last_complete_time.date() == datetime.now().date():
+        now = datetime.now()
+        if batch.last_complete_time.date() == now.date() and batch.task_progress_time.date() != now.date():
             return []
-        return [name for name in configured if name not in set(progress.completed_task_names)]
-
-    def _save_fixed_batch_progress(
-        self,
-        batch: MultiAccountRepeatNewFixedTimeBatch,
-        completed_task_names: list[str],
-        failed_task_names: list[str],
-        unfinished_task_names: list[str],
-    ) -> None:
-        """状态完全归属到顺序任务组，不再与同账号其他任务组共享。"""
-        batch.task_progress_time = datetime.now()
-        batch.completed_task_list = "\n".join(self._task_display_name(name) for name in dict.fromkeys(completed_task_names))
-        batch.failed_task_list = "\n".join(self._task_display_name(name) for name in dict.fromkeys(failed_task_names))
-        batch.unfinished_task_list = "\n".join(self._task_display_name(name) for name in dict.fromkeys(unfinished_task_names))
-        self._save_repeat_config()
-        # 组内任务的状态已落盘，立即通知正在查看任务列表的页面。
-        if getattr(self, "_overview_active", None) is not None:
-            self._publish_multi_account_overview(self.overview_kind, self._overview_active)
+        _, _, pending = daily_task_plan(batch, now=now)
+        return pending
 
     @staticmethod
     def _scheduler_next_run(scheduler, *, success: bool) -> datetime:
@@ -324,36 +236,40 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
             return next_run + timedelta(seconds=random_float)
         return parse_next_server_schedule(scheduler, random_float)
 
-    def _build_due_fixed_batch_plan(self, now: datetime):
-        """收集账号下到点的顺序任务组，按原生 Scheduler 规则排序。"""
-        due_plan = []
-        for account_index, account_info in enumerate(self.fade_conf.account_list):
-            if not self._prepare_runnable_account(account_info, log_skip=True):
-                continue
-            for batch_index, batch in enumerate(self._enabled_fixed_time_batches(account_info)):
-                if batch.scheduler.next_run > now:
-                    continue
-                task_names = self._fixed_batch_task_names_to_run(batch)
-                if task_names:
-                    due_plan.append((account_index, batch_index, account_info, batch, task_names))
-        return sorted(due_plan, key=lambda item: (item[3].scheduler.priority, item[3].scheduler.next_run, item[0], item[1]))
+    def _planning_accounts(self):
+        """共用一次账号快照筛选候选项；此快照不用于授权切号或执行。"""
+        if not self.fade_conf.account_list:
+            return
+        try:
+            section, library = self._read_account_snapshot()
+        except (OSError, ValueError, KeyError) as exc:
+            logger.warning("无法读取最新账号配置，跳过本轮排队：%s", type(exc).__name__)
+            return
+        if section is None:
+            return
 
-    def _run_orchestration_items(self):
-        """按同一 Scheduler 队列运行任务组与独立单任务。"""
-        now = datetime.now()
-        if self._delay_for_server_update_before_accounts():
-            raise TaskEnd(self.task_name)
-        due_plan = []
+        # Match find_account/library.find: trim identifiers, keep the first match.
+        rows, public_accounts = {}, {}
+        for row in section.account_list:
+            rows.setdefault(row.public_account_identifier.strip(), row)
+        for public in library.account_list:
+            public_accounts.setdefault(public.identifier.strip(), public)
+
         for account_index, account_info in enumerate(self.fade_conf.account_list):
-            if not self._prepare_runnable_account(account_info, log_skip=True):
-                continue
+            key = account_info.public_account_identifier.strip()
+            live = self._runnable_with_public(account_info, rows.get(key), public_accounts.get(key), log_skip=True)
+            if live is not None:
+                yield account_index, account_info, live
+
+    def _build_orchestration_plan(self, now: datetime):
+        due_plan = []
+        for account_index, account_info, _ in self._planning_accounts():
             for item_index, batch in enumerate(self._enabled_fixed_time_batches(account_info)):
                 if batch.scheduler.next_run > now:
                     continue
                 task_names = self._fixed_batch_task_names_to_run(batch)
                 if not task_names:
-                    if settle_completed_group(batch, now=now):
-                        self._save_repeat_config()
+                    self._settle_due_batch(account_info, batch.batch_id)
                     continue
                 due_plan.append((batch.scheduler.priority, batch.scheduler.next_run, account_index, item_index, "group", account_info, batch, task_names))
             for item_index, entry in enumerate(self._enabled_single_tasks(account_info)):
@@ -361,26 +277,44 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
                 if scheduler is not None and scheduler.next_run <= now:
                     due_plan.append((scheduler.priority, scheduler.next_run, account_index, item_index, "single", account_info, entry, [entry.task_name]))
         due_plan.sort(key=lambda item: item[:4])
+        return due_plan
+
+    def _run_orchestration_items(self):
+        """按同一 Scheduler 队列运行任务组与独立单任务。"""
+        now = datetime.now()
+        if self._delay_for_server_update_before_accounts():
+            raise TaskEnd(self.task_name)
+        due_plan = self._build_orchestration_plan(now)
         failed_account_ids: set[int] = set()
         current_account_id: int | None = None
         overall_failed = False
-        for _, _, account_index, _, item_type, account_info, item, task_names in due_plan:
+        reruns = []
+        for plan_index, (_, _, account_index, _, item_type, account_info, item, task_names) in enumerate(due_plan):
             self._yield_to_higher_priority_task()
             account_id = id(account_info)
             if account_id in failed_account_ids:
                 continue
-            if not self._is_function_account_enabled(account_info, log_skip=True):
+            live = self._prepare_runnable_account(account_info, log_skip=True)
+            if live is None:
                 continue
-            if not self._is_shared_account_enabled(account_info, log_skip=True):
+            if item_type == "single" and self._due_single_scheduler(live, item.task_name) is None:
+                continue
+            if item_type == "group" and self._due_batch(live, item.batch_id) is None:
                 continue
             if current_account_id != account_id:
                 self.current_account_info = account_info
                 if not self._switch_account(account_info):
                     overall_failed = True
+                    self._defer_after_switch_failure(account_info, due_plan[plan_index:])
+                    self._push_error_notification(account_info, "切换账号", getattr(self, "_last_switch_error", None))
                     failed_account_ids.add(account_id)
                     current_account_id = None
                     continue
                 current_account_id = account_id
+                if item_type == "single" and self._due_single_scheduler(
+                    self._prepare_runnable_account(account_info, log_skip=True), item.task_name
+                ) is None:
+                    continue
             payload = {"account_index": account_index + 1}
             if item_type == "group":
                 payload["batch_id"] = item.batch_id
@@ -388,15 +322,109 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
                 payload["task_name"] = item.task_name
             self._publish_multi_account_overview(self.overview_kind, payload)
             if item_type == "group":
-                result = self._run_fixed_time_batch(account_info, item, task_names)
+                result = self._run_daily_tasks(account_info, item, task_names, batch_id=item.batch_id)
             else:
                 result = self._run_single_orchestration_task(account_info, item)
-            if result is False:
+            if isinstance(result, _GroupRerun):
+                reruns.append((account_index, account_info, item, result))
+            elif result is False:
                 overall_failed = True
             self._publish_multi_account_overview(self.overview_kind, None)
-        next_run = self._next_orchestration_item_run()
-        self.set_next_run(self.task_name, success=None, server=False, target=next_run) if next_run else self.set_next_run(self.task_name, success=not overall_failed, server=False)
+        if reruns:
+            rerun_failed = self._run_group_reruns(reruns, current_account_id, failed_account_ids)
+            overall_failed |= rerun_failed
+        self._refresh_scheduled_queue(self.queue_mode, success=not overall_failed)
         raise TaskEnd(self.task_name)
+
+    def _run_group_reruns(self, reruns, current_account_id, failed_account_ids):
+        """One pass over this run's incomplete groups, never the mixed/single-task queue."""
+        failed = False
+        for account_index, account, group, ticket in reruns:
+            self._yield_to_higher_priority_task()
+            if self._delay_for_server_update_before_accounts():
+                raise TaskEnd(self.task_name)
+            account_id = id(account)
+            live = self._prepare_runnable_account(account, for_group_rerun=True)
+            batch = self._active_batch(live, group.batch_id) if live is not None else None
+            if not ticket.matches(batch) or not set(ticket.names).intersection(self._fixed_batch_task_names_to_run(batch)):
+                continue
+            if account_id in failed_account_ids:
+                failed = True
+                self._defer_overdue_rerun(account, group.batch_id, ticket)
+                continue
+            if account_id != current_account_id:
+                self.current_account_info = account
+                if not self._switch_account(account):
+                    failed = True
+                    failed_account_ids.add(account_id)
+                    current_account_id = None
+                    self._push_error_notification(account, "切换账号", getattr(self, "_last_switch_error", None))
+                    self._defer_overdue_rerun(account, group.batch_id, ticket)
+                    continue
+                current_account_id = account_id
+            self._publish_multi_account_overview(self.overview_kind, {
+                "account_index": account_index + 1, "batch_id": group.batch_id,
+            })
+            logger.info("%s 的顺序组 %s 开始轮末补跑，仅尝试仍未完成的项一次", account.character, group.name)
+            result = self._run_daily_tasks(account, group, ticket.names, batch_id=group.batch_id, rerun=ticket)
+            failed |= result is False
+            self._publish_multi_account_overview(self.overview_kind, None)
+        return failed
+
+    def _defer_overdue_rerun(self, account, batch_id, ticket):
+        # Normally the first pass already left a future fallback. For a long round
+        # or a zero failure interval, don't leave a failed switch due immediately.
+        if ticket.failure_next_run > datetime.now():
+            return
+
+        def edit(root, model):
+            row = find_account(root, account.public_account_identifier)
+            group = self._active_batch(row, batch_id) if row is not None else None
+            if (self._group_rerun_enabled(root) and ticket.matches(group)
+                    and self._runnable_row(account, row, model.multi_account_shared_accounts) is not None
+                    and set(ticket.names).intersection(self._fixed_batch_task_names_to_run(group))):
+                now = datetime.now().replace(microsecond=0)
+                target = self._scheduler_next_run(group.scheduler, success=False)
+                group.scheduler.next_run = target if target > now else now + timedelta(minutes=1)
+        self._commit_daily(edit)
+
+    def _due_single_scheduler(self, live_account, name, *, now=None):
+        if live_account is not None:
+            scheduler = self._scheduler_for_link(live_account, name)
+            if scheduler is not None and scheduler.enable and scheduler.next_run <= (now or datetime.now()):
+                return scheduler
+        return None
+
+    def _defer_after_switch_failure(self, account_info, remaining_plan) -> None:
+        """只顺延该账号尚未处理、仍然启用且到期的项；保留组内任务检查点。"""
+        live = self._prepare_runnable_account(account_info)
+        if live is None:
+            return
+        now = datetime.now()
+        for _, _, _, _, kind, account, item, planned in remaining_plan:
+            if account is not account_info:
+                continue
+            if kind == "group":
+                batch = self._active_batch(live, item.batch_id)
+                if batch is None or batch.scheduler.next_run > now or not set(planned).intersection(batch.task_names):
+                    continue
+                scheduler = batch.scheduler
+            else:
+                scheduler = self._due_single_scheduler(live, item.task_name, now=now)
+                if scheduler is None:
+                    continue
+            target = self._scheduler_next_run(scheduler, success=False)
+            # 零失败间隔也不能让无法登录的账号持续抢占队列。
+            if target <= now:
+                target = now.replace(microsecond=0) + timedelta(minutes=1)
+            if kind == "group":
+                item.scheduler.next_run = target
+            else:
+                set_task_local_status(item, "failed", now=now)
+                item.private_config.setdefault("scheduler", {})["next_run"] = target.isoformat()
+            logger.warning("切换账号 %s-%s 失败，%s 顺延至 %s", account.character, account.svr,
+                           item.name if kind == "group" else item.task_name, target)
+        self._save_repeat_config()
 
     def _run_single_orchestration_task(self, account_info: MultiAccountRepeatNewAccount, entry: MultiAccountRepeatNewTask) -> bool | None:
         scheduler = self._single_task_scheduler(entry)
@@ -410,54 +438,121 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
         else:
             set_task_local_status(entry, "completed" if success else "failed")
         # Resolve again after execution so an in-task switch change is not overwritten.
-        scheduler = self._single_task_scheduler(entry)
-        scheduler.next_run = self._task_next_run if success is not False and self._task_next_run else self._scheduler_next_run(scheduler, success=bool(success))
-        entry.private_config.setdefault("scheduler", {}).update(scheduler.model_dump(mode="json"))
+        if success is not None or self._task_next_run is not None:
+            scheduler = self._single_task_scheduler(entry)
+            target = (self._task_next_run if success is not False and self._task_next_run else
+                      self._scheduler_next_run(scheduler, success=bool(success)))
+            entry.private_config.setdefault("scheduler", {})["next_run"] = target.isoformat()
         self._save_repeat_config()
         return success
 
-    def _run_fixed_time_batch(self, account_info: MultiAccountRepeatNewAccount, batch: MultiAccountRepeatNewFixedTimeBatch, task_names: list[str]) -> bool:
-        progress = self._batch_progress_for_today(batch)
-        completed = list(dict.fromkeys(progress.completed_task_names))
-        failed = list(dict.fromkeys(progress.failed_task_names))
-        overall_failed = False
-        for index, task_name in enumerate(task_names):
-            self._save_fixed_batch_progress(batch, completed, failed, task_names[index:])
-            if self._run_task_with_retry(account_info, task_name, batch.task_entry(task_name)):
-                failed = [name for name in failed if name != task_name]
-                if task_name not in completed:
-                    completed.append(task_name)
-                self._save_fixed_batch_progress(batch, completed, failed, task_names[index + 1:])
-                continue
-            if task_name not in failed:
-                failed.append(task_name)
-            completed = [name for name in completed if name != task_name]
-            self._save_fixed_batch_progress(batch, completed, failed, task_names[index + 1:])
-            overall_failed = True
-        if overall_failed:
-            batch.scheduler.next_run = self._scheduler_next_run(batch.scheduler, success=False)
-            self._save_repeat_config()
-            return False
-        batch.last_complete_time = datetime.now()
-        batch.scheduler.next_run = self._scheduler_next_run(batch.scheduler, success=True)
-        self._save_fixed_batch_progress(batch, batch.task_names, [], [])
-        return True
+    @staticmethod
+    def _active_batch(account, batch_id):
+        return next((b for b in account.fixed_time_batch_list
+                     if b.batch_id == batch_id and b.scheduler.enable), None)
 
-    def _next_orchestration_item_run(self) -> datetime | None:
-        targets = [
-            batch.scheduler.next_run
-            for account in self.fade_conf.account_list
-            if self._prepare_runnable_account(account)
-            for batch in self._enabled_fixed_time_batches(account)
-        ]
-        targets.extend(
-            scheduler.next_run
-            for account in self.fade_conf.account_list
-            if self._prepare_runnable_account(account)
-            for entry in self._enabled_single_tasks(account)
-            if (scheduler := self._single_task_scheduler(entry)) is not None
-        )
-        return min(targets) if targets else None
+    @classmethod
+    def _due_batch(cls, account, batch_id):
+        batch = cls._active_batch(account, batch_id) if account is not None else None
+        return batch if batch is not None and batch.scheduler.next_run <= datetime.now() else None
+
+    def _commit_daily(self, edit):
+        # Group task runtime deltas and today's checkpoint commit together.
+        self._save_repeat_config(refresh=edit)
+
+    def _settle_due_batch(self, account, batch_id):
+        def edit(root, model):
+            row = find_account(root, account.public_account_identifier)
+            if self._runnable_row(account, row, model.multi_account_shared_accounts) is None:
+                return
+            group = self._due_batch(row, batch_id)
+            if group is None:
+                return
+            now = datetime.now()
+            if group.task_progress_time.date() != now.date() and group.last_complete_time.date() == now.date():
+                # An explicit completion date without today's itemized checkpoint.
+                group.scheduler.next_run = self._scheduler_next_run(group.scheduler, success=True)
+            else:
+                settle_completed_group(group, now=now)
+        self._commit_daily(edit)
+
+    def _run_daily_tasks(self, account, owner, planned, *, batch_id=None, rerun: _GroupRerun | None = None):
+        """Commit one outcome and select the next item from the *latest* daily progress."""
+        remaining = list(planned)  # Do not unexpectedly start work added mid-run.
+        attempted = set()
+        already_notified = set()
+        outcome = None
+        had_failure = False
+        while True:
+            next_name = final_result = None
+
+            def checkpoint(root, model):
+                nonlocal next_name, final_result
+                section = self._normal_section(root)
+                row = find_account(section, account.public_account_identifier) if section is not None else None
+                if row is None:
+                    return
+                current = row if batch_id is None else next((g for g in row.fixed_time_batch_list
+                                                             if g.batch_id == batch_id), None)
+                if current is None:
+                    return
+                active = (self._normal_section(root, for_execution=True) is not None
+                          and self._runnable_row(account, row, model.multi_account_shared_accounts) is not None)
+                if rerun is not None:
+                    # Recheck under the same lock as the checkpoint, including after switching accounts.
+                    if rerun.day != datetime.now().date():
+                        return
+                    active = active and self._group_rerun_enabled(section) and rerun.matches(current)
+                elif batch_id is not None:
+                    active = active and self._due_batch(row, batch_id) is not None
+                if not active and outcome is None:
+                    return
+
+                if rerun is not None and outcome is None and not set(remaining).intersection(daily_task_plan(current)[2]):
+                    return  # All candidates removed/settled while switching; don't change progress or schedule.
+                pending = checkpoint_daily_outcome(current, outcome, self._task_display_name)
+                if not active:
+                    return  # Keep the finished attempt, not a new completion/next_run.
+                if rerun is not None:
+                    next_name = next((n for n in pending if n in remaining), None)  # Latest group order.
+                else:
+                    next_name = next((n for n in remaining if n in pending), None)
+                if next_name is not None or not current.task_names:
+                    return
+                if batch_id is None:
+                    reconcile_normal_account_completion(current)
+                    final_result = not had_failure
+                else:
+                    final_result = not pending
+                    if final_result:
+                        current.last_complete_time = datetime.now()
+                    current.scheduler.next_run = self._scheduler_next_run(current.scheduler, success=final_result)
+                    if rerun is None and not final_result and self._group_rerun_enabled(section):
+                        names = tuple(name for name in pending if name in attempted)
+                        if names:
+                            final_result = _GroupRerun(current.task_progress_time.date(), current.scheduler.next_run,
+                                                       names, frozenset(already_notified))
+
+            self._commit_daily(checkpoint)
+            if getattr(self, "_overview_active", None) is not None:
+                self._publish_multi_account_overview(self.overview_kind, self._overview_active)
+            if next_name is None:
+                if isinstance(final_result, _GroupRerun):
+                    return final_result
+                return False if had_failure else final_result
+            remaining.remove(next_name)
+            kwargs = {"batch_id": batch_id}
+            if rerun is not None:
+                kwargs["rerun"] = rerun
+            result = self._run_task_with_retry(account, next_name, self._get_task_entry(owner, next_name), **kwargs)
+            if isinstance(result, _GroupFailureNotice):
+                if result is _GroupFailureNotice.SENT:
+                    already_notified.add(next_name)
+                result = False  # Notification timing never changes the progress or schedule.
+            if result is not None:
+                attempted.add(next_name)
+            outcome = None if result is None else (next_name, result)
+            had_failure |= result is False
 
     @staticmethod
     def _is_account_completed_today(account_info: MultiAccountRepeatNewAccount) -> bool:
@@ -468,160 +563,94 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
         """返回当前执行范围内今天尚未完整完成任务的有效账号。"""
         accounts = []
         for account_info in self.fade_conf.account_list:
-            if not self._prepare_runnable_account(account_info):
+            live = self._prepare_runnable_account(account_info)
+            if live is None:
                 continue
-            if not self._is_account_completed_today(account_info):
+            if not self._is_account_completed_today(live):
                 accounts.append(f"{account_info.character}-{account_info.svr}")
         return accounts
 
-    def _shared_public_account(self, account_info):
-        """读取当前 OAS 实例中该运行账号对应的最新公共账号状态。
+    def _edit_normal_root(self, edit) -> None:
+        # Resolve only existing accounts/tasks in the locked, latest section. Never
+        # use fade_conf as the value to write: it belongs to the running plan.
+        def apply(root):
+            edit(root)
+            return root
 
-        配置页可在本轮任务运行期间停用账号，因此此处优先从磁盘读取公共
-        账号库；这样下一个待处理账号在切换前就能看到最新总开关。读取失败
-        时才回退到当前任务启动时的配置快照。
-        """
+        self.config.update_selected_field(self.multi_account_config_attr, apply)
+
+    def _normal_section(self, root, *, for_execution=False):
+        return root
+
+    def _group_rerun_enabled(self, section):
+        # A manual run may start with the outer scheduler off. If it was on when
+        # we started, turning the feature off during the round cancels extra work.
+        return (section is not None and section.multi_account_repeat_new_config.rerun_incomplete_accounts
+                and (section.scheduler.enable or not self.fade_conf.scheduler.enable))
+
+    def _read_account_snapshot(self):
+        raw = self.config.model.read_json(self.config.config_name)
+        section_type = type(getattr(self.config.model, self.multi_account_config_attr))
+        section = self._normal_section(section_type.model_validate(raw[self.multi_account_config_attr]),
+                                       for_execution=True)
+        return section, SharedPublicAccounts.model_validate(raw.get("multi_account_shared_accounts", {}))
+
+    def _prepare_runnable_account(self, account_info, *, log_skip=False, for_group_rerun=False):
+        """Return the current runnable account row; never authorize from the old plan."""
         identifier = account_info.public_account_identifier
         try:
-            latest = self.config.model.__class__.read_json(self.config.config_name)
-            library = SharedPublicAccounts.model_validate(
-                latest.get("multi_account_shared_accounts", {})
-            )
-            return library.find(identifier)
-        except Exception as exc:
-            logger.warning("读取公共账号总开关失败，使用当前配置快照：%s", exc)
-            library = getattr(self.config, "multi_account_shared_accounts", None)
-            return library.find(identifier) if library is not None else None
+            section, library = self._read_account_snapshot()
+            if for_group_rerun and not self._group_rerun_enabled(section):
+                return None
+            account = find_account(section, identifier) if section is not None else None
+        except (OSError, ValueError, KeyError) as exc:
+            logger.warning("无法确认账号 %s 的最新开关，跳过执行：%s", identifier, type(exc).__name__)
+            return None
+        return self._runnable_row(account_info, account, library, log_skip=log_skip)
 
-    def _sync_account_from_public(self, account_info) -> bool:
-        """从可复用的公共账号库同步登录信息。"""
-        source = self._shared_public_account(account_info)
-        if source is None:
-            return False
-        account_info.sync_public_account(source)
-        return True
+    def _runnable_row(self, account_info, account, library, *, log_skip=False):
+        return self._runnable_with_public(account_info, account, library.find(account_info.public_account_identifier),
+                                          log_skip=log_skip)
 
-    def _is_function_account_enabled(self, account_info, *, log_skip: bool = False) -> bool:
-        """检查当前新版功能内的账号开关，不影响其他新版功能。"""
-        if getattr(account_info, "enabled", True):
-            return True
-        if log_skip:
-            logger.info(
-                "%s 中账号 %s（%s-%s）已停用，跳过账号切换和任务执行",
-                self._current_task_display_name(),
-                account_info.public_account_identifier,
-                account_info.character,
-                account_info.svr,
-            )
-        return False
-
-    def _is_shared_account_enabled(self, account_info, *, log_skip: bool = False) -> bool:
-        """检查当前 OAS 实例的账号总开关，不修改该账号的任务和调度状态。"""
-        source = self._shared_public_account(account_info)
-        if source is None:
-            return False
-        if source.enabled:
-            return True
-        if log_skip:
-            logger.info(
-                "公共账号 %s（%s-%s）已全局停用，跳过账号切换和任务执行",
-                source.identifier,
-                source.character,
-                source.svr,
-            )
-        return False
-
-    def _prepare_runnable_account(self, account_info, *, log_skip: bool = False) -> bool:
-        """统一准备新版多账号运行账号，先拦截全局停用再进入任何切号逻辑。"""
-        if not self._sync_account_from_public(account_info):
+    def _runnable_with_public(self, account_info, account, public, *, log_skip=False):
+        if account is None or not account.enabled or public is None or not public.enabled:
             if log_skip:
-                logger.error("新版多账号公共账号不存在：%s", account_info.public_account_identifier)
-            return False
-        return (
-            account_info.is_valid()
-            and self._is_account_in_scope(account_info)
-            and self._is_function_account_enabled(account_info, log_skip=log_skip)
-            and self._is_shared_account_enabled(account_info, log_skip=log_skip)
-        )
+                logger.info("账号 %s 已停用或不在当前清单，跳过执行", account_info.public_account_identifier)
+            return None
+        account_info.sync_public_account(public)
+        return account if account_info.is_valid() and self._is_account_in_scope(account_info) else None
 
-    def _save_repeat_config(self) -> None:
-        """只保存当前循环任务状态，避免覆盖页面刚修改的其他配置。"""
-        self.config.save_selected_fields({
-            self.multi_account_config_attr: self.fade_conf,
-        })
+    def set_next_run(self, task, finish=False, success=None, server=True, target=None):
+        if task != self.task_name:
+            return super().set_next_run(task, finish, success, server, target)
+        # The native task_delay reloads then saves the entire file. A page toggle
+        # between those operations would otherwise be lost even after the last checkpoint.
+        start = datetime.now() if finish else self.start_time
 
-    def _save_task_progress(
-        self,
-        account_info: MultiAccountRepeatNewAccount,
-        completed_task_names: list[str],
-        failed_task_names: list[str],
-        unfinished_task_names: list[str],
-    ) -> None:
-        """一次性提交账号任务状态，避免停止时成功、失败、检查点三类记录彼此不一致。"""
-        account_info.completed_task_list = "\n".join(
-            self._task_display_name(task_name)
-            for task_name in dict.fromkeys(completed_task_names)
-        )
-        account_info.failed_task_list = "\n".join(
-            self._task_display_name(task_name)
-            for task_name in dict.fromkeys(failed_task_names)
-        )
-        account_info.unfinished_task_list = "\n".join(
-            self._task_display_name(task_name)
-            for task_name in dict.fromkeys(unfinished_task_names)
-        )
-        # 状态列表只代表当天本轮执行进度，供任务页面准确展示“今日已完成/未完成”。
-        account_info.task_progress_time = datetime.now()
-        self._save_repeat_config()
-        if getattr(self, "_overview_active", None) is not None:
-            self._publish_multi_account_overview(self.overview_kind, self._overview_active)
+        def edit(root):
+            root.scheduler.next_run = next_run_from_scheduler(root.scheduler, start, success, server, target)
 
-    def _get_task_names_to_run(
-        self,
-        account_info: MultiAccountRepeatNewAccount,
-        failed_task_names: list[str],
-        unfinished_task_names: list[str],
-    ) -> list[str]:
-        """优先恢复上次失败或中断的任务，避免重复执行已成功任务。"""
-        configured_task_names = account_info.task_names
-        completed_today = normal_completed_today(account_info)
-        recovery_task_names = [*failed_task_names, *unfinished_task_names]
-        if not recovery_task_names:
-            return [name for name in configured_task_names if name not in completed_today]
+        self._edit_normal_root(edit)
 
-        task_names = [
-            task_name
-            for task_name in configured_task_names
-            if task_name in recovery_task_names
-        ]
-        removed_task_names = [
-            task_name
-            for task_name in recovery_task_names
-            if task_name not in configured_task_names
-        ]
-        if removed_task_names:
-            logger.warning(
-                "%s-%s 的失败或未完成任务已不在当前任务列表中，清除记录: %s",
-                account_info.character,
-                account_info.svr,
-                ", ".join(removed_task_names),
-            )
-            self._save_task_progress(
-                account_info,
-                [task_name for task_name in account_info.completed_task_names if task_name in configured_task_names],
-                [task_name for task_name in failed_task_names if task_name in configured_task_names],
-                [task_name for task_name in unfinished_task_names if task_name in configured_task_names],
-            )
+    def _load_account_plan(self):
+        self.fade_conf = getattr(self.config, self.multi_account_config_attr)
+        self._last_checkpoint = snapshot(self.fade_conf)
 
-        if task_names:
-            logger.info(
-                "%s-%s 上次失败或未完成任务，本次继续执行: %s",
-                account_info.character,
-                account_info.svr,
-                ", ".join(self._task_display_name(name) for name in task_names),
-            )
-            return task_names
-        return [name for name in configured_task_names if name not in completed_today]
+    def _save_repeat_config(self, *, refresh=None) -> None:
+        self._last_checkpoint = save_checkpoint(self.config, self.multi_account_config_attr,
+                                                self.fade_conf, self._last_checkpoint, refresh)
+
+    def _refresh_scheduled_queue(self, mode, *, success=None):
+        # An account may have been enabled/disabled or added since planning.
+        # Compute the wake-up time after merging progress, under the same lock.
+        def refresh(root, model):
+            target = earliest_account_run(root, model, mode, in_scope=self._is_account_in_scope)
+            if target is None:
+                target = (datetime.max if success is None else next_run_from_scheduler(
+                    root.scheduler, self.start_time, success, server=False))
+            root.scheduler.next_run = target.replace(microsecond=0)
+
+        self._save_repeat_config(refresh=refresh)
 
     @staticmethod
     def _task_display_name(task_name: str) -> str:
@@ -654,17 +683,38 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
         entry = self._schedule_entry(account, task_name)
         return self._single_task_scheduler(entry) if entry is not None else None
 
+    def _after_failed_attempt(self, account, attempt, still_enabled) -> bool:
+        """False means paused, not exhausted. Recheck on both sides of a retry restart."""
+        def allowed():
+            live = self._prepare_runnable_account(account, log_skip=True)
+            return live is not None and still_enabled(live)
+
+        if not allowed():
+            return False
+        if attempt < self.task_retry_limit:
+            self._restart_game()
+            return allowed()
+        return True
+
     def _run_task_with_retry(
         self,
         account_info: MultiAccountRepeatNewAccount,
         task_name: str,
         task_entry: MultiAccountRepeatNewTask | MultiAccountRepeatNewFixedTimeBatchTask | None = None,
-        *, independent: bool = False,
-    ) -> bool | None:
-        """执行单个任务；失败后重启游戏并最多重试三次。"""
+        *, independent: bool = False, batch_id: str | None = None, rerun: _GroupRerun | None = None,
+    ) -> bool | None | _GroupFailureNotice:
+        """执行单个任务，含首次最多尝试三次；停用时取消后续重试。"""
         self.current_account_info = account_info
         last_exception: Exception | None = None
-        for attempt in range(1, self.task_retry_limit + 1):
+
+        def still_enabled(live):
+            if independent:
+                return self._due_single_scheduler(live, task_name) is not None
+            owner = self._due_batch(live, batch_id) if batch_id is not None else live
+            return owner is not None and task_name in daily_task_plan(owner)[2]
+
+        attempt_limit = 1 if rerun is not None else self.task_retry_limit
+        for attempt in range(1, attempt_limit + 1):
             if attempt > 1:
                 logger.warning(
                     "%s-%s 的任务 %s 失败，重启游戏后重试（第 %s/%s 次）",
@@ -674,8 +724,6 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
                     attempt,
                     self.task_retry_limit,
                 )
-                # 重启不会改变当前登录账号，直接重试当前任务即可。
-                self._restart_game()
 
             logger.info(
                 "为账号 %s-%s 执行多账号多任务项 %s（第 %s/%s 次）",
@@ -683,25 +731,14 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
                 account_info.svr,
                 task_name,
                 attempt,
-                self.task_retry_limit,
+                attempt_limit,
             )
-            previous_save_fields = getattr(
-                self.config,
-                "_save_selected_fields",
-                None,
-            )
-            # 内层任务保存运行状态时，仅合并写回自身配置，不能覆盖其他多账号功能。
-            self.config._save_selected_fields = {convert_to_underscore(task_name)}
-            try:
-                task_config_backup = self._apply_private_task_config(task_name, task_entry)
-            except BaseException:
-                self.config._save_selected_fields = previous_save_fields
-                raise
+            run_config = self._task_run_config(task_name, task_entry, private_scheduler=independent)
             task_success = False
             try:
                 task_obj = self.create_task_object(
                     task_name,
-                    config=self.config,
+                    config=run_config,
                     device=self.device,
                     current_account_info=account_info,
                 )
@@ -736,27 +773,34 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
                     account_info.character,
                     account_info.svr,
                     attempt,
-                    self.task_retry_limit,
+                    attempt_limit,
                     exc,
                 )
             finally:
-                try:
-                    if task_success or self._persist_partial_runtime_record():
-                        self._save_private_runtime_record(task_entry, task_config_backup)
-                finally:
-                    try:
-                        self._restore_private_task_config(task_config_backup)
-                    finally:
-                        self.config._save_selected_fields = previous_save_fields
+                if task_success or self._persist_partial_runtime_record():
+                    self._save_private_runtime_record(task_entry, run_config)
+
+            if rerun is not None:
+                logger.warning("%s 的 %s 轮末补跑仍失败，按组调度等待下次执行", account_info.character, task_name)
+                if task_name not in rerun.already_notified:
+                    self._push_error_notification(account_info, self._task_display_name(task_name), last_exception)
+                return False
+            if not self._after_failed_attempt(account_info, attempt, still_enabled):
+                self._task_next_run = None  # A paused retry has no schedule to commit.
+                return None
 
         task_display_name = self._task_display_name(task_name)
-        logger.error(
-            f"{account_info.character}-{account_info.svr} 的任务 "
-            f"{task_display_name} 连续运行 {self.task_retry_limit} 次失败"
-        )
-        self._push_error_notification(account_info, task_display_name, last_exception)
+        if batch_id is not None and self._prepare_runnable_account(account_info, for_group_rerun=True) is not None:
+            logger.warning("%s-%s 的任务 %s 连续运行 %s 次失败，等待轮末补跑，暂不发送报错通知",
+                           account_info.character, account_info.svr, task_display_name, self.task_retry_limit)
+            notice = _GroupFailureNotice.DEFERRED
+        else:
+            logger.error("%s-%s 的任务 %s 连续运行 %s 次失败",
+                         account_info.character, account_info.svr, task_display_name, self.task_retry_limit)
+            self._push_error_notification(account_info, task_display_name, last_exception)
+            notice = _GroupFailureNotice.SENT
         self._restart_game()
-        return False
+        return notice if batch_id is not None else False
 
     def _get_task_entry(
         self,
@@ -807,64 +851,32 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
             return True
         return False
 
-    def _apply_private_task_config(
-        self,
-        task_name: str,
-        task_entry: MultiAccountRepeatNewTask | MultiAccountRepeatNewFixedTimeBatchTask | None,
-    ) -> tuple[str, BaseModel, dict[str, Any]] | None:
-        """临时套用当前任务的私有配置和运行记录，并保留完整公共配置供结束后恢复。"""
-        if task_entry is None:
-            return None
+    def _task_run_config(self, task_name, task_entry, *, private_scheduler=False) -> AccountRunConfig:
         task_key = convert_to_underscore(task_name)
-        public_config = getattr(self.config.model, task_key, None)
-        if not isinstance(public_config, BaseModel):
+        public = getattr(self.config.model, task_key, None)
+        if not isinstance(public, BaseModel):
             raise ValueError(f"找不到任务配置：{task_name}")
-
-        public_backup = copy.deepcopy(public_config)
-        # 私有配置只覆盖默认配置，不能把已经修改过的公共配置带入账号任务。
-        use_private = uses_private_config(task_entry.config_mode)
         try:
-            active = effective_task_config(public_config, task_entry, private_scheduler=isinstance(task_entry, MultiAccountRepeatNewTask) and self._has_orchestration_items())
+            active = (effective_task_config(public, task_entry, private_scheduler=private_scheduler)
+                      if task_entry is not None else public.model_copy(deep=True))
         except (ValidationError, ValueError) as exc:
             raise ValueError(f"账号私有配置无效：{task_name}: {exc}") from exc
-        BaseModel.__setattr__(self.config.model, task_key, active)
-        config_source = "私有配置" if use_private else "公共配置"
-        logger.info(
-            "为账号 %s-%s 套用任务 %s 的%s和独立运行记录",
-            getattr(getattr(self, "current_account_info", None), "character", ""),
-            getattr(getattr(self, "current_account_info", None), "svr", ""),
-            self._task_display_name(task_name),
-            config_source,
-        )
-        return task_key, public_backup, active.model_dump()
+        source = "私有配置" if task_entry and uses_private_config(task_entry.config_mode) else "公共配置"
+        logger.info("为当前账号套用任务 %s 的%s和独立运行记录", self._task_display_name(task_name), source)
+        return AccountRunConfig(self.config, task_key, active)
 
     def _persist_partial_runtime_record(self) -> bool:
         """Ordinary modes retain success-only persistence; collections may opt in."""
         return False
 
-    def _save_private_runtime_record(
-        self,
-        task_entry: MultiAccountRepeatNewTask | MultiAccountRepeatNewFixedTimeBatchTask | None,
-        backup_info: tuple[str, BaseModel, dict[str, Any]] | None,
-    ) -> None:
-        """仅在任务成功时保存本账号本任务的配置型运行记录。"""
-        if task_entry is None or backup_info is None:
-            return
-        task_key, _, baseline = backup_info
-        current = getattr(self.config.model, task_key, None)
-        if isinstance(current, BaseModel):
-            task_entry.runtime_record = self._runtime_diff(baseline, current.model_dump()) or {}
-
-    def _restore_private_task_config(
-        self,
-        backup_info: tuple[str, BaseModel, dict[str, Any]] | None,
-    ) -> None:
-        """恢复完整公共配置，避免账号运行记录泄漏到公共配置或其他账号。"""
-        if backup_info is None:
-            return
-        task_key, public_backup, _ = backup_info
-        BaseModel.__setattr__(self.config.model, task_key, public_backup)
-        self.config.save_selected_fields({task_key: public_backup})
+    def _save_private_runtime_record(self, task_entry, run_config: AccountRunConfig) -> dict[str, Any]:
+        """只提交本次执行副本中的运行增量，不写回公共任务配置。"""
+        if task_entry is None:
+            return {}
+        changes = self._runtime_diff(run_config.baseline, run_config.task_settings.model_dump()) or {}
+        if changes:
+            task_entry.runtime_record = self._deep_merge(task_entry.runtime_record, changes)
+        return changes
 
     def _restart_game(self) -> None:
         """重启游戏并等待启动就绪，供任务失败后的恢复流程使用。"""

@@ -1,10 +1,10 @@
 from typing import ClassVar
 
-from tasks.MultiAccountTaskOrchestration.script_task import ScriptTask as MultiAccountRepeatNewBase
+from tasks.MultiAccountRepeatNewNormal.script_task import ScriptTask as NormalScriptTask
 from tasks.MultiAccountCooperation.config import MultiAccountCooperation
 
 
-class ScriptTask(MultiAccountRepeatNewBase):
+class ScriptTask(NormalScriptTask):
     """按账号顺序执行协战任务列表。"""
 
     task_name: ClassVar[str] = "MultiAccountCooperation"
@@ -14,6 +14,3 @@ class ScriptTask(MultiAccountRepeatNewBase):
     task_display_names: ClassVar[dict[str, str]] = {
         "MultiAccountCooperation": "多账号协战",
     }
-
-    def _has_orchestration_items(self) -> bool:
-        return False

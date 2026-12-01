@@ -3,7 +3,7 @@
 Account/group completion lists and scheduler next-run remain mode-owned.
 """
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 from module.config.multi_account_scheduler import quick_schedule_next_run
 
@@ -23,6 +23,42 @@ def task_local_status_today(entry: Any, *, now: datetime | None = None) -> str:
     return entry.status if entry.task_progress_time.date() == stamp.date() else "pending"
 
 
+def daily_task_plan(owner: Any, *, now: datetime | None = None) -> tuple[list[str], list[str], list[str]]:
+    """Return confirmed successes, outstanding failures and work to run, in configured order."""
+    names = owner.task_names  # Enabled tasks only, including ones added after a checkpoint.
+    if owner.task_progress_time.date() != (now or datetime.now()).date():
+        return [], [], names
+    failed = set(owner.failed_task_names)
+    done = set(owner.completed_task_names) - failed - set(owner.unfinished_task_names)
+    return ([name for name in names if name in done],
+            [name for name in names if name in failed],
+            [name for name in names if name not in done])
+
+
+def checkpoint_daily_outcome(owner, outcome: tuple[str, bool] | None, display: Callable[[str], str]) -> list[str]:
+    """Apply only the finished item's result to the latest row and return today's outstanding work."""
+    now = datetime.now()
+    done, failures = set(), set()
+    if owner.task_progress_time.date() == now.date():
+        failures.update(owner.failed_task_names)
+        done = set(owner.completed_task_names) - failures - set(owner.unfinished_task_names)
+    if outcome is not None:
+        name, success = outcome
+        if success:
+            done.add(name)
+            failures.discard(name)
+        elif name not in done:  # A manual completion takes precedence over a late failure.
+            failures.add(name)
+    names = owner.task_names
+    pending = [n for n in names if n not in done]
+    # A completed member can be temporarily disabled and later re-enabled today.
+    owner.completed_task_list = "\n".join(display(e.task_name) for e in owner.task_list if e.task_name in done)
+    owner.failed_task_list = "\n".join(display(n) for n in names if n in failures)
+    owner.unfinished_task_list = "\n".join(display(n) for n in pending if n not in failures)
+    owner.task_progress_time = now
+    return pending
+
+
 def settle_completed_group(owner: Any, *, now: datetime | None = None) -> bool:
     """Finish a group whose enabled tasks were all completed today, without rerunning them.
 
@@ -30,10 +66,8 @@ def settle_completed_group(owner: Any, *, now: datetime | None = None) -> bool:
     Never advances incomplete, failed, unfinished, or yesterday's progress.
     """
     now = now or datetime.now()
-    names = set(owner.task_names)
-    if (not names or owner.task_progress_time.date() != now.date()
-            or owner.failed_task_names or owner.unfinished_task_names
-            or not names.issubset(set(owner.completed_task_names))):
+    done, _, pending = daily_task_plan(owner, now=now)
+    if not done or pending:
         return False
     if owner.last_complete_time.date() == now.date() and owner.scheduler.next_run > now:
         return False
@@ -50,13 +84,14 @@ def normal_completed_today(account: Any, *, now: datetime | None = None) -> set[
 
 def reconcile_normal_account_completion(
     account: Any, *, now: datetime | None = None, invalidate_on_incomplete: bool = True,
+    enabled_names: list[str] | None = None,
 ) -> bool:
     """Keep the account's daily completion marker aligned with its enabled tasks.
 
     Return whether the marker changed; never alter scheduling or task runtime records.
     """
     now = now or datetime.now()
-    names = set(account.task_names)
+    names = set(account.task_names if enabled_names is None else enabled_names)
     complete = (bool(names) and account.task_progress_time.date() == now.date()
                 and not account.failed_task_names and not account.unfinished_task_names
                 and names.issubset(normal_completed_today(account, now=now)))

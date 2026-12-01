@@ -61,6 +61,13 @@ class SharedPublicAccounts(ConfigBase, extra="allow"):
         serialize_indexed_models(data, "account_list", self.account_list)
         return data
 
+    def enabled_by_identifier(self) -> dict[str, bool]:
+        """Index this snapshot only; like find(), the first matching trimmed identifier wins."""
+        result = {}
+        for item in self.account_list:
+            result.setdefault(item.identifier.strip(), item.enabled)
+        return result
+
     def find(self, identifier: str) -> SharedPublicAccount | None:
         normalized = identifier.strip()
         return next((item for item in self.account_list if item.identifier.strip() == normalized), None)

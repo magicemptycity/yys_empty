@@ -161,3 +161,8 @@ def serialize_account_list(
                 continue
             value = values[index - 1] if index - 1 < len(values) else model()
             data[f"{private_name}_{index}"] = dump_model(value)
+
+
+def find_account(section, identifier):
+    return next((a for a in section.account_list
+                 if a.public_account_identifier.strip() == identifier.strip()), None)

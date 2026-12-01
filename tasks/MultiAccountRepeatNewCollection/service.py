@@ -11,9 +11,9 @@ from tasks.MultiAccountRepeatNewNormal.config import MultiAccountRepeatNewNormal
 
 
 def get_instance(collection: MultiAccountRepeatNewCollection, instance_id: str) -> NormalInstance:
-    for instance in collection.instance_list:
-        if instance.instance_id == instance_id:
-            return instance
+    instance = collection.find_instance(instance_id)
+    if instance is not None:
+        return instance
     raise ValueError("找不到集合实例")
 
 

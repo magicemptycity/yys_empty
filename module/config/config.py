@@ -205,28 +205,36 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
         update_json_file(filepath, merge)
         self.model = merged_model["value"]
 
-    def update_selected_field(self, field: str, updater) -> None:
-        """在同一文件锁事务中读取并更新一个顶层配置字段。"""
-        filepath = Path.cwd() / "config" / f"{self.config_name}.json"
-        merged_model: dict[str, ConfigModel] = {}
-
-        def merge(latest_data: dict[str, Any]) -> dict[str, Any]:
-            source = dict(latest_data or {})
-            source.pop("config_name", None)
-            latest_model = ConfigModel(config_name=self.config_name, **source)
-            current = getattr(latest_model, field, None)
+    def update_selected_field(self, field: str, updater, *, with_model: bool = False) -> None:
+        """锁内合并一个字段；with_model 给回调提供同一快照，避免再读文件。"""
+        def apply(model):
+            current = getattr(model, field, None)
             if current is None:
                 raise AttributeError(f"配置字段不存在：{field}")
-            updated = updater(current)
-            source[field] = (
-                updated.model_dump() if hasattr(updated, "model_dump") else updated
-            )
-            model = ConfigModel(config_name=self.config_name, **source)
-            merged_model["value"] = model
-            return model.model_dump()
+            return {field: updater(current, model) if with_model else updater(current)}
+
+        self.update_selected_fields(apply)
+
+    def update_selected_fields(self, updater) -> None:
+        """Commit the fields returned by updater(latest_model) under one file lock."""
+        filepath = Path.cwd() / "config" / f"{self.config_name}.json"
+        committed = None
+
+        def merge(latest_data):
+            nonlocal committed
+            source = dict(latest_data or {})
+            source.pop("config_name", None)
+            if not source:
+                # ConfigModel(name) reads the file; do not re-enter the same lock.
+                source = ConfigModel().model_dump(exclude={"config_name"})
+            latest = ConfigModel(config_name=self.config_name, **source)
+            for field, value in updater(latest).items():
+                source[field] = value.model_dump() if hasattr(value, "model_dump") else value
+            committed = ConfigModel(config_name=self.config_name, **source)
+            return committed.model_dump()
 
         update_json_file(filepath, merge)
-        self.model = merged_model["value"]
+        self.model = committed
 
     def save(self) -> None:
         """
@@ -238,6 +246,28 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
             self.save_selected_fields(None, *selected_fields)
             return
         self.model.write_json(self.config_name, self.model.dict())
+
+    def _save_weekly_scheduler_changes(self, result: dict) -> None:
+        # Priority checks can apply the weekly plan between two account tasks.
+        # Only the switches/times set by that plan may be written from this process.
+        changes = {}
+        for name in result['applied'] + result['restored'] + result['disabled']:
+            field = convert_to_underscore(name)
+            scheduler = getattr(self.model, field).scheduler
+            changes[field] = {'enable': scheduler.enable}
+            if name in result['applied']:
+                changes[field]['next_run'] = scheduler.next_run
+
+        def merge(raw):
+            if not raw:
+                raw = ConfigModel().model_dump()
+                raw['config_name'] = self.config_name
+            for field, values in changes.items():
+                raw.setdefault(field, {}).setdefault('scheduler', {}).update(values)
+            return raw
+
+        raw = update_json_file(Path.cwd() / 'config' / f'{self.config_name}.json', merge)
+        self.model = ConfigModel(config_name=self.config_name, **{k: v for k, v in raw.items() if k != 'config_name'})
 
     def apply_weekly_schedule_today(
         self,
@@ -306,7 +336,7 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
 
         if not data['enabled']:
             if changed:
-                self.save()
+                self._save_weekly_scheduler_changes(result)
             if preserve_existing_times:
                 weekly_schedule.clear_turtle_restore_pending()
             else:
@@ -351,7 +381,7 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
 
         if preserve_existing_times:
             if changed:
-                self.save()
+                self._save_weekly_scheduler_changes(result)
             weekly_schedule.clear_turtle_restore_pending()
             logger.info(
                 f"Weekly turtle sync preserved scheduler times: "
@@ -392,7 +422,7 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
             changed = True
 
         if changed:
-            self.save()
+            self._save_weekly_scheduler_changes(result)
         weekly_schedule.mark_applied(now)
         logger.info(
             f"Weekly schedule daily sync: applied={result['applied']}, "

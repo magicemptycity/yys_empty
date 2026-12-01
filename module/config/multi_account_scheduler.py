@@ -94,3 +94,26 @@ def quick_schedule_next_run(scheduler: Any, *, run_now: bool) -> datetime:
     if getattr(scheduler, "server_update", time(hour=9)) == time(hour=9):
         return now + interval + timedelta(seconds=random_float)
     return parse_next_server_schedule(scheduler, random_float)
+
+
+def earliest_account_run(section, model, mode: str, *, in_scope=None) -> datetime | None:
+    """Compute the virtual queue from one snapshot (safe inside a config transaction)."""
+    targets = []
+    for account in section.account_list:
+        public = model.multi_account_shared_accounts.find(account.public_account_identifier)
+        if not account.enabled or not public or not public.enabled or not public.is_valid():
+            continue
+        if in_scope is not None and not in_scope(public):
+            continue
+        if mode == 'account_scheduler' and account.scheduler.enable:
+            targets.append(account.scheduler.next_run)
+        if mode in ('fixed_group', 'orchestration'):
+            targets.extend(batch.scheduler.next_run for batch in account.fixed_time_batch_list
+                           if batch.scheduler.enable and batch.task_names)
+        if mode in ('timed', 'orchestration'):
+            for entry in account.task_list:
+                task = getattr(model, convert_to_underscore(entry.task_name), None)
+                scheduler = resolve_independent_scheduler(getattr(task, 'scheduler', None), entry)
+                if scheduler and scheduler.enable:
+                    targets.append(timed_next_run(entry) if mode == 'timed' else scheduler.next_run)
+    return min(targets, default=None)

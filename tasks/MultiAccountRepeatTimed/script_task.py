@@ -1,21 +1,17 @@
 from __future__ import annotations
 
-import copy
 import random
 from datetime import datetime, time, timedelta
-from typing import Any, ClassVar
+from typing import ClassVar
 
 from module.config.multi_account_task_progress import set_task_local_status
-from module.config.model_overrides import model_with_group_overrides
-from module.config.multi_account_scheduler import has_private_task_overrides, resolve_independent_scheduler, timed_next_run, set_timed_next_run
-from module.config.multi_account_task_source import effective_task_config, uses_private_config
+from module.config.multi_account_scheduler import resolve_independent_scheduler, timed_next_run, set_timed_next_run
 from module.config.utils import (
     convert_to_underscore,
     parse_next_server_schedule,
 )
 from module.exception import RequestHumanTakeover, TaskEnd
 from module.logger import logger
-from pydantic import BaseModel, ValidationError
 from tasks.MultiAccountTaskOrchestration.script_task import ScriptTask as MultiAccountRepeatNewBase
 from tasks.Restart.server_update import (
     build_server_update_delay_target,
@@ -39,7 +35,7 @@ class ScriptTask(MultiAccountRepeatNewBase):
 
     def run(self):
         logger.hr(self._current_task_display_name(), 1)
-        self.fade_conf = getattr(self.config, self.multi_account_config_attr)
+        self._load_account_plan()
         self._account_scope = getattr(self, "current_account_info", None)
         now = datetime.now()
         overall_failed = False
@@ -64,14 +60,13 @@ class ScriptTask(MultiAccountRepeatNewBase):
 
         failed_account_ids: set[int] = set()
         current_account_id: int | None = None
-        for account_index, _, _, account, entry in due_plan:
+        for plan_index, (account_index, _, _, account, entry) in enumerate(due_plan):
             self._yield_to_higher_priority_task()
-            if not self._is_function_account_enabled(account, log_skip=True):
-                continue
-            if not self._is_shared_account_enabled(account, log_skip=True):
-                continue
             account_id = id(account)
             if account_id in failed_account_ids:
+                continue
+            live = self._prepare_runnable_account(account, log_skip=True)
+            if self._due_single_scheduler(live, entry.task_name) is None:
                 continue
 
             # 只有需要处理另一个账号时才切号；因全局优先级排序可能在账号间往返。
@@ -85,25 +80,15 @@ class ScriptTask(MultiAccountRepeatNewBase):
                         "切换账号",
                         getattr(self, "_last_switch_error", None),
                     )
-                    # 当前账号本轮已到期的任务均无法执行，统一按失败间隔顺延。
-                    for _, _, _, planned_account, planned_entry in due_plan:
-                        if id(planned_account) != account_id:
-                            continue
-                        set_task_local_status(planned_entry, "failed")
-                        self._sync_entry_scheduler_next_run(
-                            planned_entry,
-                            self._fallback_next_run(
-                                planned_entry.task_name,
-                                planned_entry,
-                                success=False,
-                            ),
-                        )
+                    self._defer_timed_switch_failure(account, due_plan[plan_index:])
                     failed_account_ids.add(account_id)
                     current_account_id = None
                     self._refresh_outer_next_run(success=False)
                     continue
                 current_account_id = account_id
-
+                live = self._prepare_runnable_account(account, log_skip=True)
+                if self._due_single_scheduler(live, entry.task_name) is None:
+                    continue
             self._publish_multi_account_overview(
                 "timed",
                 {"account_index": account_index + 1, "task_name": entry.task_name},
@@ -126,6 +111,19 @@ class ScriptTask(MultiAccountRepeatNewBase):
         self._refresh_outer_next_run(success=not overall_failed)
         raise TaskEnd(self.task_name)
 
+    def _defer_timed_switch_failure(self, account, remaining_plan):
+        live = self._prepare_runnable_account(account)
+        now = datetime.now().replace(microsecond=0)
+        for _, _, _, planned_account, entry in remaining_plan:
+            if planned_account is not account:
+                continue
+            scheduler = self._due_single_scheduler(live, entry.task_name, now=now)
+            if scheduler is None:
+                continue  # Removed, disabled or postponed while switching.
+            set_task_local_status(entry, "failed", now=now)
+            target = self._next_run_from_scheduler(scheduler, now, False, True, None)
+            self._sync_entry_scheduler_next_run(entry, target if target > now else now + timedelta(minutes=1))
+
     def _build_due_task_plan(
         self,
         now: datetime,
@@ -134,25 +132,22 @@ class ScriptTask(MultiAccountRepeatNewBase):
         due_plan: list[
             tuple[int, int, int, MultiAccountRepeatTimedAccount, MultiAccountRepeatTimedTask]
         ] = []
-        for account_index, account in enumerate(self.fade_conf.account_list):
-            if not self._prepare_runnable_account(account, log_skip=True):
-                continue
+        for account_index, account, live in self._planning_accounts():
+            latest = {entry.task_name: entry for entry in live.task_list}
             for task_index, entry in enumerate(account.task_list):
-                scheduler = self._entry_scheduler(entry.task_name, entry)
-                if not getattr(scheduler, "enable", False) or not entry.task_name or timed_next_run(entry) > now:
+                current = latest.get(entry.task_name)
+                if current is None or not entry.task_name:
                     continue
-                priority = self._entry_priority(entry)
+                scheduler = self._entry_scheduler(current.task_name, current)
+                if not getattr(scheduler, "enable", False) or timed_next_run(current) > now:
+                    continue
+                try:
+                    priority = int(getattr(scheduler, "priority", 5))
+                except (TypeError, ValueError):
+                    priority = 5
                 due_plan.append((account_index, task_index, priority, account, entry))
 
         return sorted(due_plan, key=lambda item: (item[2], item[0], item[1]))
-
-    def _entry_priority(self, entry: MultiAccountRepeatTimedTask) -> int:
-        """读取账号任务私有 scheduler 的优先级，异常值回退为默认 5。"""
-        scheduler = self._entry_scheduler(entry.task_name, entry)
-        try:
-            return int(getattr(scheduler, "priority", 5))
-        except (TypeError, ValueError):
-            return 5
 
     def _defer_tasks_for_server_update(self, now: datetime) -> bool:
         """维护期间顺延本 OAS 中所有即将运行的账号任务。"""
@@ -187,97 +182,7 @@ class ScriptTask(MultiAccountRepeatNewBase):
 
     def _refresh_outer_next_run(self, success: bool | None = None) -> None:
         """立即刷新并保存外层任务的 next_run，取所有账号任务的最早时间。"""
-        next_runs = [
-            timed_next_run(entry)
-            for account in self.fade_conf.account_list
-            if self._prepare_runnable_account(account)
-            for entry in account.task_list
-            if (
-                getattr(self._entry_scheduler(entry.task_name, entry), "enable", False)
-                and entry.task_name
-                and timed_next_run(entry)
-            )
-        ]
-        target = min(next_runs) if next_runs else None
-        if target is not None:
-            # 先保存账号任务，再保存外层时间；不能调用 task_delay 后再保存，
-            # 因为 task_delay 会 reload 配置，可能覆盖刚刚更新的账号任务。
-            self.fade_conf.scheduler.next_run = target.replace(microsecond=0)
-            self._save_repeat_config()
-            logger.attr(f"{self.task_name}.scheduler.next_run", self.fade_conf.scheduler.next_run)
-            return
-
-        # 没有任何账号任务时，仍按外层任务的成功/失败间隔安排下一次运行。
-        self.set_next_run(self.task_name, success=success, server=False)
-        self._save_repeat_config()
-
-    @staticmethod
-    def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-        """递归合并运行记录；运行记录只覆盖本账号本任务已产生的状态。"""
-        result = copy.deepcopy(base)
-        for key, value in override.items():
-            if isinstance(value, dict) and isinstance(result.get(key), dict):
-                result[key] = ScriptTask._deep_merge(result[key], value)
-            else:
-                result[key] = copy.deepcopy(value)
-        return result
-
-    @classmethod
-    def _runtime_diff(cls, before: Any, after: Any, path: tuple[str, ...] = ()) -> Any:
-        """提取任务运行中改变的配置字段，不保存公共调度器状态。"""
-        if path == ("scheduler",):
-            return None
-        if isinstance(before, dict) and isinstance(after, dict):
-            diff: dict[str, Any] = {}
-            for key, value in after.items():
-                changed = cls._runtime_diff(before.get(key), value, path + (str(key),))
-                if changed is not None:
-                    diff[key] = changed
-            return diff or None
-        if before != after:
-            return copy.deepcopy(after)
-        return None
-
-    @staticmethod
-    def _has_private_task_overrides(private_config: dict[str, Any]) -> bool:
-        return has_private_task_overrides(private_config)
-
-    def _apply_timed_task_config(
-        self,
-        task_name: str,
-        task_entry: MultiAccountRepeatTimedTask,
-    ) -> tuple[str, BaseModel, dict[str, Any]]:
-        """临时套用私有配置和该账号的运行记录，并保存完整公共配置备份。"""
-        task_key = convert_to_underscore(task_name)
-        public_config = getattr(self.config.model, task_key, None)
-        if not isinstance(public_config, BaseModel):
-            raise ValueError(f"找不到任务配置：{task_name}")
-
-        public_backup = copy.deepcopy(public_config)
-        # 私有配置只覆盖默认配置，不能把已经修改过的公共配置带入账号任务。
-        use_private = uses_private_config(task_entry.config_mode)
-        try:
-            active = effective_task_config(public_config, task_entry, private_scheduler=True)
-        except (ValidationError, ValueError) as exc:
-            raise ValueError(f"账号私有配置无效：{task_name}: {exc}") from exc
-        baseline = active.model_dump()
-        BaseModel.__setattr__(self.config.model, task_key, active)
-        logger.info(
-            "为账号 %s-%s 套用任务 %s 的%s和运行记录",
-            self.current_account_info.character,
-            self.current_account_info.svr,
-            task_name,
-            "私有配置" if use_private else "公共配置",
-        )
-        return task_key, public_backup, active.model_dump()
-
-    def _restore_timed_task_config(self, backup_info: tuple[str, BaseModel, dict[str, Any]] | None) -> None:
-        """恢复完整公共配置，防止任一账号的运行记录写入公共配置或其他账号。"""
-        if backup_info is None:
-            return
-        task_key, public_backup, _ = backup_info
-        BaseModel.__setattr__(self.config.model, task_key, public_backup)
-        self.config.save_selected_fields({task_key: public_backup})
+        self._refresh_scheduled_queue("timed", success=success)
 
     def _entry_scheduler(self, task_name: str, entry: MultiAccountRepeatTimedTask):
         task_config = getattr(self.config.model, convert_to_underscore(task_name), None)
@@ -361,17 +266,13 @@ class ScriptTask(MultiAccountRepeatNewBase):
         task_name = entry.task_name
         last_exception: Exception | None = None
         for attempt in range(1, self.task_retry_limit + 1):
-            backup = self._apply_timed_task_config(task_name, entry)
-            task_key, _, baseline = backup
-            previous = getattr(self.config, "_save_selected_fields", None)
-            self.config._save_selected_fields = {task_key}
-            task_obj = None
+            run_config = self._task_run_config(task_name, entry, private_scheduler=True)
             task_success = False
             captured = {"next_run": None}
             try:
                 task_obj = self.create_task_object(
                     task_name,
-                    config=self.config,
+                    config=run_config,
                     device=self.device,
                     current_account_info=account,
                 )
@@ -379,7 +280,7 @@ class ScriptTask(MultiAccountRepeatNewBase):
                 task_success = self._call_account_task(
                     task_obj, task_name, account, check_due=attempt == 1,
                     resolve_next=lambda start, success, server, target: self._next_run_from_scheduler(
-                        getattr(getattr(self.config, task_key, None), "scheduler", None),
+                        run_config.task_settings.scheduler,
                         start, success, server, target,
                     ),
                 )
@@ -394,7 +295,7 @@ class ScriptTask(MultiAccountRepeatNewBase):
                 self.save_error_log()
                 last_exception = exc
                 logger.exception(
-                    "定时任务 %s（%s-%s）失败，第%s/%s次",
+                    "独立任务 %s（%s-%s）失败，第%s/%s次",
                     task_name,
                     account.character,
                     account.svr,
@@ -403,33 +304,25 @@ class ScriptTask(MultiAccountRepeatNewBase):
                 )
                 task_success = False
             finally:
-                try:
-                    if task_success:
-                        active = getattr(self.config.model, task_key, None)
-                        if isinstance(active, BaseModel):
-                            entry.runtime_record = self._runtime_diff(baseline, active.model_dump()) or {}
-                        self._sync_entry_scheduler_next_run(
-                            entry,
-                            captured["next_run"]
-                            or self._fallback_next_run(task_name, entry, success=True),
-                        )
-                finally:
-                    try:
-                        self._restore_timed_task_config(backup)
-                    finally:
-                        self.config._save_selected_fields = previous
+                if task_success:
+                    self._save_private_runtime_record(entry, run_config)
+                    self._sync_entry_scheduler_next_run(
+                        entry, captured["next_run"] or self._fallback_next_run(task_name, entry, success=True),
+                    )
 
             if task_success:
                 logger.info(
-                    "%s-%s 的定时任务 %s 执行结束，下次运行：%s",
+                    "%s-%s 的独立任务 %s 执行结束，下次运行：%s",
                     account.character,
                     account.svr,
                     task_name,
                     timed_next_run(entry),
                 )
                 return True
-            if attempt < self.task_retry_limit:
-                self._restart_game()
+            if not self._after_failed_attempt(
+                account, attempt, lambda live: self._due_single_scheduler(live, task_name) is not None,
+            ):
+                return None
 
         self._push_error_notification(account, self._task_display_name(task_name), last_exception)
         self._sync_entry_scheduler_next_run(

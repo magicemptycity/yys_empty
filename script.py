@@ -460,7 +460,7 @@ class Script:
             logger.set_file_logger(self.config_name, do_cleanup=True)
         start_day = date.today()
         logger.info(f'Start scheduler loop: {self.config_name}')
-        self.config.model.running_task = ''
+        self.config.save_selected_fields({'running_task': ''})
         self.anti_ban_guard.reset()
 
         # Update GUI 防呆, 读取设置并立刻显示后台模拟器到前台
@@ -510,14 +510,14 @@ class Script:
             self.device.stuck_record_clear()
             self.device.click_record_clear()
             logger.hr(task, level=0)
-            self.config.model.running_task = task
+            self.config.save_selected_fields({'running_task': task})
             # 任务真正开始后立即刷新总览，否则界面会继续把它显示为 pending。
             self.config.update_scheduler()
             if self.state_queue:
                 self.state_queue.put({"schedule": self.config.get_schedule_data()})
             _task_start = datetime.now()
             success = self.run(inflection.camelize(task))
-            self.config.model.running_task = ''
+            self.config.save_selected_fields({'running_task': ''})
             # 任务结束后立即移除 running 状态，重新显示 pending/waiting 队列。
             self.config.update_scheduler()
             if self.state_queue:

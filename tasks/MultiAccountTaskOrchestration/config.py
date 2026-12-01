@@ -33,7 +33,7 @@ class MultiAccountRepeatNewConfig(ConfigBase, extra="allow"):
     rerun_incomplete_accounts: bool = Field(
         default=False,
         title="未完成账号自动再执行一次",
-        description="本轮结束后检查今天仍未完整完成的账号，并仅额外再执行一轮；已完整完成的账号会自动跳过。",
+        description="普通清单在轮末补跑未完成账号；顺序任务和编排只补本轮顺序组中仍启用且未完成的项，每项额外尝试一次。独立任务按自己的调度器运行。",
     )
 
 

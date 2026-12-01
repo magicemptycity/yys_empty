@@ -1,7 +1,8 @@
 """Multiple independently scheduled normal multi-account instances in one OAS task."""
-from typing import Any
+from datetime import datetime
+from typing import Any, Literal
 
-from pydantic import Field, model_serializer, model_validator
+from pydantic import BaseModel, Field, model_serializer, model_validator
 
 from tasks.Component.config_base import ConfigBase
 from tasks.Component.config_scheduler import Scheduler
@@ -13,9 +14,15 @@ from tasks.Component.MultiAccount.multi_account_config import (
 from tasks.MultiAccountRepeatNewNormal.config import MultiAccountRepeatNewNormal
 
 
+class InstanceRunResult(BaseModel):
+    finished_at: datetime
+    result: Literal["completed", "failed"]
+
+
 class NormalInstance(ConfigBase):
     instance_id: str = Field(default="", title="实例标识")
     name: str = Field(default="", title="实例名称")
+    last_finished_run: InstanceRunResult | None = None
     normal: MultiAccountRepeatNewNormal = Field(default_factory=MultiAccountRepeatNewNormal)
 
 
@@ -28,6 +35,9 @@ class MultiAccountRepeatNewCollection(ConfigBase):
     )
     instance_list: list[NormalInstance] = Field(default_factory=list)
     shared_runtime_records: dict[str, dict[str, dict[str, Any]]] = Field(default_factory=dict)
+
+    def find_instance(self, instance_id: str):
+        return next((i for i in self.instance_list if i.instance_id == instance_id), None)
 
     @model_validator(mode="before")
     @classmethod

@@ -5,14 +5,17 @@ import random
 from datetime import datetime, time, timedelta
 from typing import Any, ClassVar
 
+from module.config.account_run_config import AccountRunConfig
 from module.config.model_overrides import model_with_field_overrides
+from module.config.multi_account_scheduler import earliest_account_run
 from module.config.utils import (
     convert_to_underscore,
     parse_next_server_schedule,
 )
 from module.exception import RequestHumanTakeover, TaskEnd
 from module.logger import logger
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
+from tasks.Component.MultiAccount.multi_account_config import find_account
 from tasks.MultiAccountTaskOrchestration.script_task import ScriptTask as MultiAccountRepeatNewBase
 from tasks.Restart.server_update import build_server_update_delay_target, is_server_update_window
 
@@ -36,7 +39,7 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
 
     def run(self) -> None:
         logger.hr(self._current_task_display_name(), 1)
-        self.fade_conf = getattr(self.config, self.multi_account_config_attr)
+        self._load_account_plan()
         self._account_scope = getattr(self, "current_account_info", None)
         now = datetime.now()
 
@@ -49,15 +52,17 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
         overall_failed = False
         for index, account in pending:
             self._yield_to_higher_priority_task()
-            if not self._is_function_account_enabled(account, log_skip=True):
-                continue
-            if not self._is_shared_account_enabled(account, log_skip=True):
+            if not self._ready_or_defer(self._prepare_runnable_account(account, log_skip=True)):
                 continue
             self.current_account_info = account
             self._publish_overview({"account_index": index + 1})
             logger.hr(f"处理账号 {account.character}-{account.svr}", 2)
 
-            if not self._switch_account(account):
+            switched = self._switch_account(account)
+            if not self._ready_or_defer(self._prepare_runnable_account(account, log_skip=True)):
+                self._publish_overview(None)
+                continue
+            if not switched:
                 overall_failed = True
                 self._push_error_notification(
                     account,
@@ -69,8 +74,14 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
                 self._publish_overview(None)
                 continue
 
-            if not self._run_inner_with_retry(account):
-                overall_failed = True
+            # Inner card tasks call config.save(); scope those writes too.
+            previous = getattr(self.config, "_save_selected_fields", None)
+            self.config._save_selected_fields = {self.inner_task_config_attr}
+            try:
+                if self._run_inner_with_retry(account) is False:
+                    overall_failed = True
+            finally:
+                self.config._save_selected_fields = previous
             self._refresh_outer_next_run()
             self._publish_overview(None)
 
@@ -80,56 +91,74 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
             logger.warning(f"{self._current_task_display_name()}本轮存在失败账号，已分别安排重试")
         raise TaskEnd(self.task_name)
 
-    def _collect_pending_accounts(self, now: datetime) -> list[tuple[int, Any]]:
-        """筛选到期账号，并在切号前处理账号禁止时段。"""
-        pending: list[tuple[int, Any]] = []
-        for index, account in enumerate(self.fade_conf.account_list):
-            if not self._prepare_runnable_account(account, log_skip=True):
-                continue
-            if not account.scheduler.enable:
-                continue
-            setattr(account, self.next_run_field, account.scheduler.next_run)
-            deferred = self._deferred_forbidden_time(account, account.scheduler.next_run)
-            if deferred is not None:
-                self._set_account_next_run(account, deferred)
-                logger.info(
-                    "%s-%s 的下一次%s时间位于禁止时段，顺延到 %s",
-                    account.character, account.svr, self.action_label, deferred,
-                )
-                continue
-            if account.scheduler.next_run > now:
-                continue
+    def _forbidden_target(self, account, now: datetime, *, planning: bool = False) -> datetime | None:
+        if account.scheduler.next_run <= now:
             deferred = self._deferred_forbidden_time(account, now)
             if deferred is not None:
-                self._set_account_next_run(account, deferred)
-                logger.info(
-                    "%s-%s 当前处于禁止%s时段，顺延到 %s",
-                    account.character, account.svr, self.action_label, deferred,
-                )
-                continue
-            pending.append((index, account))
-        pending.sort(
-            key=lambda item: (
-                item[1].scheduler.priority,
-                item[1].scheduler.next_run,
-                item[0],
-            )
-        )
-        self._save_repeat_config()
-        return pending
+                return deferred
+        if planning:
+            # A future slot inside a window can be moved without waking up for it.
+            deferred = self._deferred_forbidden_time(account, account.scheduler.next_run)
+            if deferred is not None and deferred > now:
+                return deferred
+        return None
 
-    def _run_inner_with_retry(self, account: Any) -> bool:
+    def _defer_blocked_accounts(self, blocked, now: datetime, *, planning: bool = False) -> None:
+        # Recheck under the file lock so a stale decision cannot overwrite a page edit.
+        def defer(root, model):
+            for candidate in blocked:
+                row = find_account(root, candidate.public_account_identifier)
+                row = self._runnable_row(candidate, row, model.multi_account_shared_accounts)
+                if row is None or not row.scheduler.enable:
+                    continue
+                target = self._forbidden_target(row, now, planning=planning)
+                if target is not None:
+                    self._set_account_next_run(row, target)
+                    logger.info("%s-%s 命中禁止%s时段，顺延到 %s", row.character, row.svr, self.action_label, target)
+            earliest = earliest_account_run(root, model, "account_scheduler", in_scope=self._is_account_in_scope)
+            root.scheduler.next_run = (earliest or datetime.max).replace(microsecond=0)
+            return root
+
+        self.config.update_selected_field(self.multi_account_config_attr, defer, with_model=True)
+
+    def _ready_or_defer(self, live) -> bool:
+        """实际切号、启动或重试前，按最新账号配置和当前时间决定是否放行。"""
+        now = datetime.now()
+        if live is None or not live.scheduler.enable or live.scheduler.next_run > now:
+            return False
+        if self._forbidden_target(live, now) is None:
+            return True
+        self._defer_blocked_accounts([live], now)
+        return False
+
+    def _collect_pending_accounts(self, now: datetime) -> list[tuple[int, Any]]:
+        pending, blocked = [], []
+        for index, account, live in self._planning_accounts():
+            if not live.scheduler.enable:
+                continue
+            if self._forbidden_target(live, now, planning=True) is not None:
+                blocked.append(live)
+            elif live.scheduler.next_run <= now:
+                pending.append((live.scheduler.priority, live.scheduler.next_run, index, account))
+        if blocked:
+            self._defer_blocked_accounts(blocked, now, planning=True)
+        pending.sort(key=lambda item: item[:3])
+        return [(index, account) for _, _, index, account in pending]
+
+    def _run_inner_with_retry(self, account: Any) -> bool | None:
         """执行内层业务任务；失败重启并按统一上限重试。"""
         last_exception: Exception | None = None
         for attempt in range(1, self.task_retry_limit + 1):
-            backup = self._apply_account_config(account)
+            run_config = self._card_run_config(account)
+            public_backup = (copy.deepcopy(getattr(getattr(self.config, self.inner_task_config_attr), self.settings_group))
+                             if run_config is self.config else None)
             captured: dict[str, datetime | None] = {"next_run": None}
-            task_obj = None
+            started = False
             success = False
             try:
                 task_obj = self.create_task_object(
                     self.inner_task_name,
-                    config=self.config,
+                    config=run_config,
                     device=self.device,
                     current_account_info=account,
                 )
@@ -155,6 +184,10 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
 
                 # 内层只计算当前账号下次运行时间，不能写入公共任务 Scheduler。
                 task_obj.set_next_run = capture
+                # Task initialization (or a retry restart) can itself cross the boundary.
+                if not self._ready_or_defer(self._prepare_runnable_account(account, log_skip=True)):
+                    return None
+                started = True
                 task_obj.run()
                 success = True
             except TaskEnd:
@@ -170,8 +203,12 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
                     attempt, self.task_retry_limit,
                 )
             finally:
-                self._before_restore_account_config(account)
-                self._restore_account_config(backup)
+                if public_backup is not None:
+                    # Public-mode card tasks retain their existing public save policy.
+                    setattr(getattr(self.config, self.inner_task_config_attr), self.settings_group, public_backup)
+                elif started and self.persist_private_config_after_run:
+                    settings = getattr(run_config.task_settings, self.settings_group)
+                    account.private_config = {self.settings_group: settings.model_dump()}
 
             if success:
                 next_time = captured["next_run"] or self._calculate_account_next_run(
@@ -186,8 +223,8 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
                     getattr(account, self.next_run_field),
                 )
                 return True
-            if attempt < self.task_retry_limit:
-                self._restart_game()
+            if not self._after_failed_attempt(account, attempt, self._ready_or_defer):
+                return None
 
         self._schedule_account_next_run(account, success=False, start_time=datetime.now())
         self._push_error_notification(account, self.action_label, last_exception)
@@ -198,11 +235,10 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
         )
         return False
 
-    def _apply_account_config(self, account: Any):
+    def _card_run_config(self, account: Any):
         """临时套用账号私有配置，并由 Pydantic 统一转换存储格式。"""
-        backup = copy.deepcopy(getattr(getattr(self.config, self.inner_task_config_attr), self.settings_group))
         if getattr(account.config_mode, "value", account.config_mode) == "public":
-            return backup
+            return self.config
         overrides = account.private_config.get(self.settings_group, {})
         if not isinstance(overrides, dict):
             raise ValueError(f"账号私有{self.action_label}配置无效：{self.settings_group} 必须是对象")
@@ -218,19 +254,9 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
             )
         except (ValidationError, ValueError) as exc:
             raise ValueError(f"账号私有{self.action_label}配置无效：{exc}") from exc
-        setattr(getattr(self.config, self.inner_task_config_attr), self.settings_group, active)
-        return backup
-
-    def _before_restore_account_config(self, account: Any) -> None:
-        if not self.persist_private_config_after_run:
-            return
-        if getattr(account.config_mode, "value", account.config_mode) == "public":
-            return
-        active = getattr(getattr(self.config, self.inner_task_config_attr), self.settings_group)
-        account.private_config = {self.settings_group: active.model_dump()}
-
-    def _restore_account_config(self, backup: BaseModel) -> None:
-        setattr(getattr(self.config, self.inner_task_config_attr), self.settings_group, backup)
+        section = getattr(self.config, self.inner_task_config_attr).model_copy(deep=True)
+        setattr(section, self.settings_group, active)
+        return AccountRunConfig(self.config, self.inner_task_config_attr, section)
 
     def _active_forbid_windows(
         self,
@@ -293,17 +319,7 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
         return True
 
     def _refresh_outer_next_run(self) -> None:
-        next_runs = [
-            account.scheduler.next_run
-            for account in self.fade_conf.account_list
-            if self._prepare_runnable_account(account) and account.scheduler.enable
-        ]
-        self.fade_conf.scheduler.next_run = (
-            min(next_runs).replace(microsecond=0)
-            if next_runs
-            else datetime.max.replace(microsecond=0)
-        )
-        self._save_repeat_config()
+        self._refresh_scheduled_queue("account_scheduler")
 
     def _set_account_next_run(
         self, account: Any, next_run: datetime
