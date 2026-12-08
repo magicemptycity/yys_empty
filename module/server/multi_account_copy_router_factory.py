@@ -19,8 +19,7 @@ def register_account_copy_route(router: APIRouter, feature: MultiAccountFeature,
 
 
 def register_normal_account_copy_route(router: APIRouter, feature: MultiAccountFeature,
-                                       load: Callable[[str], Any],
-                                       save: Callable[[str, Any], None]) -> Callable:
+                                       begin_edit: Callable[[str], Any]) -> Callable:
     """Same-mode clones inherit the normal task-copy behavior via adapters."""
     if feature.mode not in {"normal", "task_list"}:
         raise ValueError(f"{feature.key} 不是普通任务列表模式")
@@ -28,8 +27,9 @@ def register_normal_account_copy_route(router: APIRouter, feature: MultiAccountF
 
     async def copy_account_tasks_to_accounts(script_name: str, account_index: int,
                                              request: CopyAccountTasksRequest):
-        candidate, result = copy_account_tasks(load(script_name), account_index, request)
-        save(script_name, candidate)
+        edit = begin_edit(script_name)
+        candidate, result = copy_account_tasks(edit.section, account_index, request)
+        edit.save(candidate)
         return result
 
     register_account_copy_route(router, feature, copy_account_tasks_to_accounts, kind="tasks")

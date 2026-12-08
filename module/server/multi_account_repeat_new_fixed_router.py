@@ -4,15 +4,16 @@ from datetime import datetime, time
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ValidationError
 
 from module.config.model_overrides import model_with_group_overrides
 from module.config.utils import convert_to_underscore
 from module.config.multi_account_scheduler import quick_schedule_next_run
-from module.config.multi_account_scheduler import earliest_account_run
+from module.server.multi_account_identity import account_request
+from module.server.multi_account_section_edit import AccountSectionEdit
 from module.server.api_logger import ApiLoggingRoute
-from module.server.multi_account_schedule_commit import broadcast_schedule_overview, commit_schedule_change
+from module.server.multi_account_schedule_commit import broadcast_schedule_overview
 from module.server.multi_account_copy_service import copy_group_configuration, copy_task_configuration
 from module.server.multi_account_account_write_service import (
     add_account as _add_account,
@@ -71,7 +72,7 @@ from tasks.Component.config_scheduler import Scheduler
 from tasks.MultiAccountTaskOrchestration.task_name_resolver import TASK_NAME_ALIASES, TaskNameResolver
 
 
-multi_account_repeat_new_fixed_app = APIRouter(route_class=ApiLoggingRoute)
+multi_account_repeat_new_fixed_app = APIRouter(route_class=ApiLoggingRoute, dependencies=[Depends(account_request)])
 
 
 class CopyFixedAccountGroupsRequest(BaseModel):
@@ -89,15 +90,8 @@ def _section(script_name: str, *, model=None):
     return section
 
 
-def _library(script_name: str):
-    library = getattr(mm.config_cache(script_name).model, "multi_account_shared_accounts", None)
-    if library is None:
-        raise HTTPException(status_code=404, detail="当前配置没有公共账号库")
-    return library
-
-
-def _save(script_name: str, **fields) -> None:
-    mm.config_cache(script_name).save_selected_fields(fields)
+def _begin_edit(script_name: str):
+    return AccountSectionEdit(mm.config_cache(script_name), FEATURE_BY_KEY["multi_account_repeat_new_fixed"])
 
 
 async def _broadcast_multi_account_overview(script_name: str) -> None:
@@ -133,14 +127,8 @@ def _ensure_disabled_batch_task_entry(
     return _ensure_group_task(batch, task_name, MultiAccountRepeatNewFixedTimeBatchTask)
 
 
-
-
 def _scheduler_next_run(scheduler: Scheduler, *, run_now: bool) -> datetime:
     return quick_schedule_next_run(scheduler, run_now=run_now)
-
-
-def _fixed_batch_target(script_name: str, section) -> datetime | None:
-    return earliest_account_run(section, mm.config_cache(script_name).model, "fixed_group")
 
 
 def _refresh_fixed_batch_next_run(batch: MultiAccountRepeatNewFixedTimeBatch, *, now: datetime | None = None, force: bool = False) -> None:
@@ -149,15 +137,6 @@ def _refresh_fixed_batch_next_run(batch: MultiAccountRepeatNewFixedTimeBatch, *,
         return
     if batch.scheduler.next_run.year <= 2023 and force:
         batch.scheduler.next_run = (now or datetime.now()).replace(microsecond=0)
-
-
-def refresh_fixed_time_scheduler(script_name: str, section) -> None:
-    target = _fixed_batch_target(script_name, section)
-    section.scheduler.next_run = (
-        target.replace(microsecond=0)
-        if target is not None
-        else datetime.max.replace(microsecond=0)
-    )
 
 
 def _serialize_fixed_batch(batch):
@@ -172,29 +151,12 @@ def _task_display_name(task_name: str) -> str:
     return aliases[0] if aliases else canonical_name
 
 
-
-
-
-
 def _task_entry(account: MultiAccountRepeatNewAccount, task_name: str) -> MultiAccountRepeatNewTask:
     key = convert_to_underscore(task_name.strip())
     for entry in account.task_list:
         if convert_to_underscore(entry.task_name) == key:
             return entry
     raise HTTPException(status_code=404, detail="账号没有配置该任务")
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def _default_private_config(script_name: str, task_name: str) -> dict:
@@ -223,11 +185,11 @@ list_task_account_summaries, get_task_account = register_account_read_routes(
 
 @multi_account_repeat_new_fixed_app.post('/{script_name}/multi_account_repeat_new_fixed/accounts')
 async def add_task_account(script_name: str, public_account_identifier: str):
-    section = _section(script_name)
-    source = _public_account(_library(script_name), public_account_identifier)
+    edit = _begin_edit(script_name)
+    section = edit.section
+    source = _public_account(edit.config.model.multi_account_shared_accounts, public_account_identifier)
     if _add_account(section, source, MultiAccountRepeatNewAccount):
-        refresh_fixed_time_scheduler(script_name, section)
-        _save(script_name, multi_account_repeat_new_fixed=section)
+        edit.save(section)
         await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -250,20 +212,22 @@ async def delete_task_account(script_name: str, identifier: str):
 
 @multi_account_repeat_new_fixed_app.post('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/tasks')
 async def add_task(script_name: str, account_index: int, task_name: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     key = _validate_task_name(script_name, task_name)
     if _add_task_entry(account, key, MultiAccountRepeatNewTask, mode="group"):
-        _save(script_name, multi_account_repeat_new_fixed=section)
+        edit.save(section)
     return True
 
 @multi_account_repeat_new_fixed_app.delete('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/tasks/{task_name}')
 async def delete_task(script_name: str, account_index: int, task_name: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     entry = _task_entry(account, task_name)
     _delete_task_entry(account, entry, mode="group")
-    _save(script_name, multi_account_repeat_new_fixed=section)
+    edit.save(section)
     return True
 
 @multi_account_repeat_new_fixed_app.get('/{script_name}/multi_account_repeat_new_fixed/fixed-time-tasks')
@@ -297,7 +261,8 @@ async def add_fixed_time_batch(
         name: str | None = None,
         run_time: str | None = None,
 ):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     batch_name = (name or "").strip() or "固定时间特殊任务"
     if len(batch_name) > 40:
@@ -317,20 +282,21 @@ async def add_fixed_time_batch(
         scheduler=scheduler,
     )
     account.fixed_time_batch_list.append(batch)
-    refresh_fixed_time_scheduler(script_name, section)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return _serialize_fixed_batch(batch)
 
 
 @multi_account_repeat_new_fixed_app.delete('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/fixed-time-batches/{batch_id}')
 async def delete_fixed_time_batch(script_name: str, account_index: int, batch_id: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     batch = _batch(account, batch_id)
     account.fixed_time_batch_list.remove(batch)
-    refresh_fixed_time_scheduler(script_name, section)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -339,7 +305,8 @@ async def copy_account_groups_to_accounts(
     script_name: str, account_index: int, request: CopyFixedAccountGroupsRequest,
 ):
     """Copy selected schedule groups atomically; target runtime is never overwritten."""
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     source = _task_account(section, account_index)
     requested = list(dict.fromkeys(request.batch_ids))
     groups = [batch for batch in source.fixed_time_batch_list if batch.batch_id in requested]
@@ -350,26 +317,15 @@ async def copy_account_groups_to_accounts(
     targets = list(dict.fromkeys(request.target_account_indexes))
     if not targets or account_index in targets:
         raise HTTPException(status_code=400, detail="目标账号无效")
-    for index in targets:
-        target = _task_account(section, index)
-        if not request.overwrite_existing and any(
-            batch.name == source_batch.name
-            for batch in target.fixed_time_batch_list for source_batch in groups
-        ):
-            raise HTTPException(status_code=409, detail="目标账号已有同名任务组，请确认覆盖")
     candidate = copy.deepcopy(section)
     copied = {}
     for index in targets:
         target = _task_account(candidate, index)
         for source_batch in groups:
-            copy_group_configuration(source_batch, target)
+            copy_group_configuration(source_batch, target, overwrite_existing=request.overwrite_existing)
         copied[index] = [batch.name for batch in groups]
-    await commit_schedule_change(
-        script_name, candidate,
-        refresh=refresh_fixed_time_scheduler,
-        save=lambda name, value: _save(name, multi_account_repeat_new_fixed=value),
-        broadcast=_broadcast_multi_account_overview,
-    )
+    edit.save(candidate)
+    await _broadcast_multi_account_overview(script_name)
     return {"success": True, "copied": copied, "failed": {}}
 
 
@@ -381,7 +337,8 @@ async def copy_fixed_time_batch_to_accounts(
         target_account_indexes: str,
 ):
     """复制固定时间批次的周期、任务及批次私有配置，不复制运行记录。"""
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     source_account = _task_account(section, account_index)
     source_batch = _batch(source_account, batch_id)
     try:
@@ -416,28 +373,30 @@ async def copy_fixed_time_batch_to_accounts(
         copied_count += 1
     if not copied_count:
         raise HTTPException(status_code=400, detail="没有可复制的目标账号")
-    refresh_fixed_time_scheduler(script_name, section)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 @multi_account_repeat_new_fixed_app.put('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/fixed-time-batches/{batch_id}/enable')
 async def set_fixed_time_batch_enable(script_name: str, account_index: int, batch_id: str, value: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     batch = _batch(_task_account(section, account_index), batch_id)
     batch.scheduler.enable = _convert_argument("boolean", value)
-    refresh_fixed_time_scheduler(script_name, section)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
 
 @multi_account_repeat_new_fixed_app.put('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/fixed-time-batches/{batch_id}/run-time')
 async def set_fixed_time_batch_run_time(script_name: str, account_index: int, batch_id: str, value: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     batch = _batch(_task_account(section, account_index), batch_id)
     set_group_run_time(batch.scheduler, value)
-    refresh_fixed_time_scheduler(script_name, section)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -454,11 +413,12 @@ async def set_fixed_time_batch_schedule(
         random_week_days: int = 1,
 ):
     """一次性更新时间段的时间和运行周期。"""
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     batch = _batch(_task_account(section, account_index), batch_id)
     set_group_schedule(batch.scheduler, run_time, schedule_mode, interval_days, weekdays, random_week_days)
-    refresh_fixed_time_scheduler(script_name, section)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -481,37 +441,40 @@ async def set_fixed_time_batch_scheduler_arg(
     value,
 ):
     """使用 OAS 原生 Scheduler 的校验规则更新一个时间段。"""
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     batch = _batch(account, batch_id)
     edit_group_scheduler_arg(batch, argument, types, value, initialize_on_enable=False)
-    refresh_fixed_time_scheduler(script_name, section)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
 
 @multi_account_repeat_new_fixed_app.put('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/fixed-time-batches/{batch_id}/quick-schedule')
 async def quick_schedule_fixed_time_batch(script_name: str, account_index: int, batch_id: str, run_now: bool = True):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     batch = _batch(_task_account(section, account_index), batch_id)
     batch.scheduler.next_run = _scheduler_next_run(batch.scheduler, run_now=run_now)
-    refresh_fixed_time_scheduler(script_name, section)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
 
 @multi_account_repeat_new_fixed_app.post('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/fixed-time-batches/{batch_id}/rerun')
 async def rerun_fixed_time_batch(script_name: str, account_index: int, batch_id: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     batch = _batch(_task_account(section, account_index), batch_id)
     batch.last_complete_time = datetime(2023, 1, 1)
     batch.task_progress_time = datetime.now()
     batch.completed_task_list = ""
     batch.failed_task_list = ""
     batch.unfinished_task_list = ""
-    _save(script_name, multi_account_repeat_new_fixed=section)
+    edit.save(section)
     return True
 
 
@@ -523,18 +486,20 @@ async def set_fixed_time_batch_last_complete_time(script_name: str, account_inde
             parsed = parsed.replace(tzinfo=None)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="完成时间格式错误，应为 YYYY-MM-DD HH:MM:SS") from exc
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     _batch(_task_account(section, account_index), batch_id).last_complete_time = parsed
-    _save(script_name, multi_account_repeat_new_fixed=section)
+    edit.save(section)
     return True
 
 
 @multi_account_repeat_new_fixed_app.put('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/fixed-time-batches/{batch_id}/tasks/order')
 async def reorder_fixed_time_batch_tasks(script_name: str, account_index: int, batch_id: str, task_names: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     batch = _batch(_task_account(section, account_index), batch_id)
     batch.task_list = _reorder_enabled_tasks(batch.task_list, task_names)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+    edit.save(section)
     return True
 
 
@@ -548,7 +513,8 @@ async def set_fixed_time_batch_task_status(script_name: str, account_index: int,
 
 @multi_account_repeat_new_fixed_app.post('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/fixed-time-batches/{batch_id}/tasks')
 async def add_fixed_time_batch_task(script_name: str, account_index: int, batch_id: str, task_name: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     batch = _batch(account, batch_id)
     normalized = _normalize_batch_task_names(script_name, task_name)
@@ -557,8 +523,8 @@ async def add_fixed_time_batch_task(script_name: str, account_index: int, batch_
     task_key = normalized[0]
     _add_group_task(batch, task_key, MultiAccountRepeatNewFixedTimeBatchTask)
     _refresh_fixed_batch_next_run(batch, force=True)
-    refresh_fixed_time_scheduler(script_name, section)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -572,29 +538,31 @@ async def set_fixed_time_batch_task_enable(
     value: str,
 ):
     """停用或恢复时间段任务，不删除其私有配置和运行记录。"""
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     batch = _batch(account, batch_id)
     entry = _batch_task_entry(batch, task_name)
     _set_entry_enabled(entry, _convert_argument("boolean", value))
     _refresh_fixed_batch_next_run(batch, force=True)
-    refresh_fixed_time_scheduler(script_name, section)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
 
 @multi_account_repeat_new_fixed_app.delete('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/fixed-time-batches/{batch_id}/tasks/{task_name}')
 async def delete_fixed_time_batch_task(script_name: str, account_index: int, batch_id: str, task_name: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     batch = _batch(account, batch_id)
     entry = _batch_task_entry(batch, task_name)
     # OAS 左滑停用语义：不删除任务私有配置，仅取消当前时间段的启用状态。
     _set_entry_enabled(entry, False)
     _refresh_fixed_batch_next_run(batch, force=True)
-    refresh_fixed_time_scheduler(script_name, section)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -626,7 +594,8 @@ async def set_fixed_time_batch_task_arg(
         script_name: str, account_index: int, batch_id: str, task_name: str,
         group: str, argument: str, types: str, value,
 ):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     batch = _batch(account, batch_id)
     if convert_to_underscore(group) == "scheduler":
@@ -640,7 +609,7 @@ async def set_fixed_time_batch_task_arg(
         if mode is None:
             raise HTTPException(status_code=400, detail="配置来源无效")
         entry.config_mode = mode
-        _save(script_name, multi_account_repeat_new_fixed=section)
+        edit.save(section)
         return True
     task_config = getattr(mm.config_cache(script_name).model, convert_to_underscore(task_name), None)
     if not isinstance(task_config, BaseModel):
@@ -656,21 +625,22 @@ async def set_fixed_time_batch_task_arg(
     except (ValidationError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"批次私有参数无效：{exc}") from exc
     entry.private_config = private
-    _save(script_name, multi_account_repeat_new_fixed=section)
+    edit.save(section)
     return True
 
 
 @multi_account_repeat_new_fixed_app.put('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/fixed-time-batches/{batch_id}/tasks/{task_name}/private/default')
 async def reset_fixed_time_batch_task_private_config_to_default(script_name: str, account_index: int, batch_id: str, task_name: str):
     # 恢复任务模型的默认值，而不是清空后继续继承公共配置。
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     entry = _find_batch_task_entry(_batch(account, batch_id), task_name)
     # 从未保存过私有配置的停用任务本来就在使用默认值。
     if entry is None:
         return True
     entry.private_config = _default_private_config(script_name, entry.task_name)
-    _save(script_name, multi_account_repeat_new_fixed=section)
+    edit.save(section)
     return True
 
 
@@ -705,7 +675,8 @@ async def get_private_args(script_name: str, account_index: int, task_name: str)
 
 @multi_account_repeat_new_fixed_app.put('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/tasks/{task_name}/{group}/{argument}/value')
 async def set_private_arg(script_name: str, account_index: int, task_name: str, group: str, argument: str, types: str, value):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     entry = _task_entry(account, task_name)
     normalized_group = convert_to_underscore(group)
@@ -715,7 +686,7 @@ async def set_private_arg(script_name: str, account_index: int, task_name: str, 
         if mode is None:
             raise HTTPException(status_code=400, detail="配置来源无效")
         entry.config_mode = mode
-        _save(script_name, multi_account_repeat_new_fixed=section)
+        edit.save(section)
         return True
     if getattr(entry.config_mode, "value", entry.config_mode) != "private":
         raise HTTPException(status_code=400, detail="当前使用公共配置，请先切换为私有配置")
@@ -732,7 +703,7 @@ async def set_private_arg(script_name: str, account_index: int, task_name: str, 
     except (ValidationError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"私有参数无效：{exc}") from exc
     entry.private_config = private
-    _save(script_name, multi_account_repeat_new_fixed=section)
+    edit.save(section)
     return True
 
 
@@ -744,7 +715,8 @@ async def copy_private_args_to_accounts(
         target_account_indexes: str,
 ):
     """复制当前账号该任务的私有覆盖配置，不复制任务状态与调度信息。"""
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     source_account = _task_account(section, account_index)
     source_entry = _task_entry(source_account, task_name)
     try:
@@ -781,13 +753,14 @@ async def copy_private_args_to_accounts(
         copied_count += 1
     if not copied_count:
         raise HTTPException(status_code=400, detail="没有可复制的目标账号")
-    _save(script_name, multi_account_repeat_new_fixed=section)
+    edit.save(section)
     return True
 
 
 @multi_account_repeat_new_fixed_app.put('/{script_name}/multi_account_repeat_new_fixed/accounts/{account_index}/tasks/{task_name}/private/default')
 async def reset_private_args_to_default(script_name: str, account_index: int, task_name: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     entry = _task_entry(_task_account(section, account_index), task_name)
     private = _default_private_config(script_name, entry.task_name)
     task_config = getattr(mm.config_cache(script_name).model, convert_to_underscore(entry.task_name), None)
@@ -797,11 +770,8 @@ async def reset_private_args_to_default(script_name: str, account_index: int, ta
     except (ValidationError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"默认私有参数无效：{exc}") from exc
     entry.private_config = private
-    _save(script_name, multi_account_repeat_new_fixed=section)
+    edit.save(section)
     return True
-
-
-
 
 
 register_account_copy_route(

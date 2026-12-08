@@ -1,21 +1,22 @@
 import copy
-import random
-from datetime import datetime, time, timedelta
+from datetime import datetime, time
 from dataclasses import dataclass
 from typing import Any, Type
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ValidationError
 
 from module.config.model_overrides import model_with_field_overrides, model_with_group_overrides
-from module.config.utils import apply_random_week_schedule_edit, convert_to_underscore
+from module.config.multi_account_scheduler import quick_schedule_next_run
+from module.config.utils import apply_week_rule_edit, convert_to_underscore
 from module.server.multi_account_account_write_service import refresh_account_queue, remove_running_account, save_account_enabled
-from module.config.multi_account_scheduler import earliest_account_run
+from module.server.multi_account_identity import account_request, resolve_row as _account, validate_refs
+from module.server.multi_account_section_edit import AccountSectionEdit
 from module.server.api_logger import ApiLoggingRoute
 from module.server.main_manager import mm
 from module.server.multi_account_feature_registry import MultiAccountFeature
 from tasks.Component.MultiAccount.shared_public_accounts import SharedPublicAccount
-from module.config.utils import parse_next_server_schedule
+from module.server.multi_account_task_config_service import serialize_group as _serialize_group
 
 @dataclass(frozen=True)
 class AccountSchedulerRouterSpec:
@@ -83,7 +84,7 @@ class AccountSchedulerRouterSpec:
 
 
 def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRouter:
-    router = APIRouter(route_class=ApiLoggingRoute)
+    router = APIRouter(route_class=ApiLoggingRoute, dependencies=[Depends(account_request)])
 
 
     def _section_from_model(model):
@@ -104,15 +105,8 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
         return library
 
 
-    def _refresh_outer_scheduler(script_name: str, section) -> None:
-        """只使用真正可运行的账号计算外层任务唤醒时间。"""
-        target = earliest_account_run(section, mm.config_cache(script_name).model, "account_scheduler")
-        section.scheduler.next_run = (target or datetime.max).replace(microsecond=0)
-
-
-    def _save(script_name: str, section) -> None:
-        _refresh_outer_scheduler(script_name, section)
-        mm.config_cache(script_name).save_selected_fields({spec.section_attr: section})
+    def _begin_edit(script_name: str):
+        return AccountSectionEdit(mm.config_cache(script_name), spec.feature)
 
 
     async def _broadcast_overview(script_name: str) -> None:
@@ -138,39 +132,6 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
         return [item for item in section.account_list if item.public_account_identifier.strip()]
 
 
-    def _account(section, index: int) -> Any:
-        accounts = _accounts(section)
-        if index < 1 or index > len(accounts):
-            raise HTTPException(status_code=404, detail="运行账号不存在")
-        return accounts[index - 1]
-
-
-    def _serialize_group(group: BaseModel) -> list[dict]:
-        schema = group.__class__.model_json_schema()
-        values = group.model_dump()
-        definitions = schema.get("$defs", {})
-        result: list[dict] = []
-        for name, definition in schema.get("properties", {}).items():
-            if "default" not in definition:
-                continue
-            item = {
-                "name": name,
-                "title": definition.get("title", name),
-                "description": definition.get("description", ""),
-                "default": definition["default"],
-                "value": values.get(name, definition["default"]),
-                "type": definition.get("type", "enum"),
-            }
-            ref = definition.get("$ref")
-            if ref:
-                enum_name = ref.rsplit("/", 1)[-1]
-                enum_values = definitions.get(enum_name, {}).get("enum")
-                if enum_values:
-                    item["enumEnum"] = enum_values
-            result.append(item)
-        return result
-
-
     def _convert_argument(types: str, value):
         if types == "integer":
             return int(value)
@@ -190,6 +151,10 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
         return {spec.settings_group: spec.settings_model().model_dump()}
 
 
+    def _public_settings(model):
+        return getattr(getattr(model, spec.public_task_attr), spec.settings_group)
+
+
     def _account_settings_config(account: Any) -> BaseModel:
         return spec.settings_model.model_validate(account.private_config.get(spec.settings_group, {}))
 
@@ -201,20 +166,6 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
 
     def _account_scheduler(account: Any) -> Any:
         return account.scheduler
-
-
-    def _scheduler_next_run(scheduler: Any, *, run_now: bool) -> datetime:
-        """与 OAS quick run / quick wait 一致地安排虚拟账号任务。"""
-        now = datetime.now().replace(microsecond=0)
-        if run_now:
-            return now - timedelta(days=1)
-        interval = scheduler.success_interval
-        next_run = now + interval
-        float_time = scheduler.float_time
-        random_float = random.randint(0, float_time.hour * 3600 + float_time.minute * 60 + float_time.second)
-        if scheduler.server_update == time(hour=9):
-            return next_run + timedelta(seconds=random_float)
-        return parse_next_server_schedule(scheduler, random_float)
 
 
     def _overview_sort_key(row: dict, index: int) -> tuple:
@@ -262,14 +213,16 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
         accounts = _accounts(_section_from_model(model))
         if not accounts:
             return {"accounts": []}
-        shared = _library_from_model(model).enabled_by_identifier()
+        shared = _library_from_model(model).by_identifier()
         now = datetime.now()
         rows = []
         for index, account in enumerate(accounts, start=1):
             scheduler = _account_scheduler(account)
             next_run = scheduler.next_run
-            shared_enabled = shared.get(account.public_account_identifier.strip(), False)
-            runnable = scheduler.enable and account.enabled and shared_enabled
+            public = shared.get(account.public_account_identifier.strip())
+            shared_enabled = public.enabled if public is not None else None
+            valid = public is not None and public.is_valid()
+            runnable = scheduler.enable and account.enabled and shared_enabled and valid
             rows.append({
                 "index": index,
                 "public_account_identifier": account.public_account_identifier,
@@ -278,6 +231,7 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
                 "enabled": scheduler.enable,
                 "account_enabled": account.enabled,
                 "shared_account_enabled": shared_enabled,
+                "account_valid": valid,
                 "next_run": next_run.isoformat(sep=" ", timespec="seconds"),
                 spec.next_run_field: next_run.isoformat(sep=" ", timespec="seconds"),
                 "priority": scheduler.priority,
@@ -294,9 +248,10 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
 
     @router.post(f'/{{script_name}}/{spec.api_prefix}/accounts')
     async def add_account(script_name: str, public_account_identifier: str):
-        section = _section(script_name)
-        source = _public_account(_library_from_model(mm.config_cache(script_name).model), public_account_identifier)
-        if any(item.public_account_identifier == source.identifier for item in section.account_list):
+        edit = _begin_edit(script_name)
+        section = edit.section
+        source = _public_account(_library_from_model(edit.config.model), public_account_identifier)
+        if any(item.public_account_identifier.strip() == source.identifier.strip() for item in section.account_list):
             return True
         account = spec.account_model()
         account.sync_public_account(source)
@@ -304,7 +259,7 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
         setattr(account, spec.next_run_field, account.scheduler.next_run)
         account.private_config = _default_settings_config()
         section.account_list.append(account)
-        _save(script_name, section)
+        edit.save(section)
         await _broadcast_overview(script_name)
         return True
 
@@ -331,7 +286,8 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
 
     @router.put(f'/{{script_name}}/{spec.api_prefix}/public-args/{{group}}/{{argument}}/value')
     async def set_public_arg(script_name: str, group: str, argument: str, types: str, value):
-        section = _section(script_name)
+        edit = _begin_edit(script_name)
+        section = edit.section
         allowed = {"scheduler", spec.public_config_attr}
         if convert_to_underscore(group) not in allowed:
             raise HTTPException(status_code=400, detail="不支持修改该任务配置")
@@ -342,7 +298,7 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
             })
         except (ValidationError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=f"任务参数无效：{exc}") from exc
-        _save(script_name, candidate)
+        edit.save(candidate)
         await _broadcast_overview(script_name)
         return True
 
@@ -354,7 +310,8 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
 
     @router.put(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}/scheduler-args/{{argument}}/value')
     async def set_account_scheduler_arg(script_name: str, account_index: int, argument: str, types: str, value):
-        section = _section(script_name)
+        edit = _begin_edit(script_name)
+        section = edit.section
         account = _account(section, account_index)
         candidate = copy.deepcopy(_account_scheduler(account))
         try:
@@ -362,17 +319,12 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
                 candidate,
                 {argument: _convert_argument(types, value)},
             )
+            apply_week_rule_edit(candidate, convert_to_underscore(argument))
         except (ValidationError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=f"账号任务调度器无效：{exc}") from exc
-        apply_random_week_schedule_edit(
-            candidate, convert_to_underscore(argument),
-            getattr(candidate, convert_to_underscore(argument)),
-        )
-        if convert_to_underscore(argument) in {"schedule_mode", "weekdays", "random_week_days", "random_weekdays"}:
-            candidate.next_run = _scheduler_next_run(candidate, run_now=False)
         account.scheduler = candidate
         setattr(account, spec.next_run_field, candidate.next_run)
-        _save(script_name, section)
+        edit.save(section)
         await _broadcast_overview(script_name)
         return True
 
@@ -387,10 +339,11 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
 
     @router.put(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}/enable')
     async def set_account_enable(script_name: str, account_index: int, value: str):
-        section = _section(script_name)
+        edit = _begin_edit(script_name)
+        section = edit.section
         account = _account(section, account_index)
         account.scheduler.enable = _convert_argument("boolean", value)
-        _save(script_name, section)
+        edit.save(section)
         await _broadcast_overview(script_name)
         return True
 
@@ -404,7 +357,9 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
             public = model.multi_account_shared_accounts.find(account.public_account_identifier)
             if public is None or not public.enabled or not account.enabled or not account.scheduler.enable:
                 raise HTTPException(status_code=409, detail="账号或调度器已停用，请刷新后重试")
-            account.scheduler.next_run = _scheduler_next_run(account.scheduler, run_now=run_now)
+            if not public.is_valid():
+                raise HTTPException(status_code=409, detail="请先在公共账号库补全角色和区服")
+            account.scheduler.next_run = quick_schedule_next_run(account.scheduler, run_now=run_now)
             setattr(account, spec.next_run_field, account.scheduler.next_run)
             refresh_account_queue(section, model, spec.feature)
             return section
@@ -416,12 +371,13 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
 
     @router.get(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}/{spec.settings_path}')
     async def get_account_settings_args(script_name: str, account_index: int):
-        account = _account(_section(script_name), account_index)
+        model = mm.config_cache(script_name).model
+        account = _account(_section_from_model(model), account_index)
         use_private = getattr(account.config_mode, "value", account.config_mode) == "private"
         active = (
             _account_settings_config(account)
             if use_private
-            else getattr(getattr(mm.config_cache(script_name).model, spec.public_task_attr), spec.settings_group)
+            else account.public_settings(_public_settings(model))
         )
         arguments = _serialize_group(active)
         arguments.insert(0, {
@@ -438,14 +394,21 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
 
     @router.put(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}/{spec.settings_path}/{{argument}}/value')
     async def set_account_settings_arg(script_name: str, account_index: int, argument: str, types: str, value):
-        section = _section(script_name)
-        account = _account(section, account_index)
         if convert_to_underscore(argument) == "config_mode":
             if value not in {"public", "private"}:
                 raise HTTPException(status_code=400, detail="配置来源无效")
-            account.config_mode = value
-            _save(script_name, section)
+
+            def apply(section, model):
+                validate_refs(section)
+                _account(section, account_index).set_settings_mode(value, _public_settings(model))
+                refresh_account_queue(section, model, spec.feature)
+                return section
+
+            mm.config_cache(script_name).update_selected_field(spec.section_attr, apply, with_model=True)
             return True
+        edit = _begin_edit(script_name)
+        section = edit.section
+        account = _account(section, account_index)
         if getattr(account.config_mode, "value", account.config_mode) != "private":
             raise HTTPException(status_code=400, detail="当前使用公共配置，请先切换为私有配置")
         candidate = _account_settings_config(account)
@@ -458,34 +421,35 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
         except (ValidationError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=f"账号任务配置无效：{exc}") from exc
         account.private_config = {spec.settings_group: candidate.model_dump()}
-        _save(script_name, section)
+        edit.save(section)
         return True
 
 
     @router.put(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}/{spec.settings_path}/default')
     async def reset_account_settings_args(script_name: str, account_index: int):
-        section = _section(script_name)
+        edit = _begin_edit(script_name)
+        section = edit.section
         _account(section, account_index).private_config = _default_settings_config()
-        _save(script_name, section)
+        edit.save(section)
         return True
 
 
     @router.post(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}/{spec.settings_path}/copy')
     async def copy_account_settings_args(script_name: str, account_index: int, target_account_indexes: str):
-        section = _section(script_name)
-        source = _account(section, account_index)
-        targets = _parse_target_indexes(target_account_indexes)
-        copied = 0
-        for target_index in targets:
-            if target_index == account_index:
-                continue
-            target = _account(section, target_index)
-            target.config_mode = source.config_mode
-            target.private_config = copy.deepcopy(source.private_config)
-            copied += 1
-        if not copied:
+        targets = _parse_target_indexes(target_account_indexes) - {account_index}
+        if not targets:
             raise HTTPException(status_code=400, detail="没有可复制的目标账号")
-        _save(script_name, section)
+
+        def apply(section, model):
+            validate_refs(section)
+            # Source progress and every target identity come from the same locked snapshot.
+            source = _account(section, account_index)
+            for index in targets:
+                _account(section, index).copy_settings_from(source)
+            refresh_account_queue(section, model, spec.feature)
+            return section
+
+        mm.config_cache(script_name).update_selected_field(spec.section_attr, apply, with_model=True)
         return True
 
 
@@ -504,54 +468,68 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
     @router.post(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}/forbid-periods')
     async def add_forbid_period(script_name: str, account_index: int):
         _require_forbid_periods()
-        section = _section(script_name)
+        edit = _begin_edit(script_name)
+        section = edit.section
         _account(section, account_index).forbid_periods.append(spec.period_model())
-        _save(script_name, section)
+        edit.save(section)
         return True
 
 
-    @router.put(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}/forbid-periods/{{period_index}}')
-    async def update_forbid_period(script_name: str, account_index: int, period_index: int, start: str, end: str):
+    def checked_period(account, index, count, start, end):
+        periods = account.forbid_periods
+        if len(periods) == count and 1 <= index <= len(periods):
+            period = periods[index - 1]
+            if (period.start, period.end) == (start, end):
+                return index - 1
+        raise HTTPException(status_code=409, detail="禁止时段已变化，请刷新后重试")
+
+
+    @router.put(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}/forbid-periods/{{period_index:int}}')
+    async def update_forbid_period(script_name: str, account_index: int, period_index: int, start: str, end: str,
+                                  expected_count: int, expected_start: time, expected_end: time):
         _require_forbid_periods()
-        section = _section(script_name)
+        edit = _begin_edit(script_name)
+        section = edit.section
         account = _account(section, account_index)
-        if period_index < 1 or period_index > len(account.forbid_periods):
-            raise HTTPException(status_code=404, detail="禁止时段不存在")
+        slot = checked_period(account, period_index, expected_count, expected_start, expected_end)
         try:
-            account.forbid_periods[period_index - 1] = spec.period_model(
+            account.forbid_periods[slot] = spec.period_model(
                 start=start, end=end
             )
         except (ValidationError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=f"禁止时段格式无效：{exc}") from exc
-        _save(script_name, section)
+        edit.save(section)
         return True
 
 
-    @router.delete(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}/forbid-periods/{{period_index}}')
-    async def delete_forbid_period(script_name: str, account_index: int, period_index: int):
+    @router.delete(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}/forbid-periods/{{period_index:int}}')
+    async def delete_forbid_period(script_name: str, account_index: int, period_index: int,
+                                  expected_count: int, expected_start: time, expected_end: time):
         _require_forbid_periods()
-        section = _section(script_name)
+        edit = _begin_edit(script_name)
+        section = edit.section
         account = _account(section, account_index)
-        if period_index < 1 or period_index > len(account.forbid_periods):
-            raise HTTPException(status_code=404, detail="禁止时段不存在")
-        account.forbid_periods.pop(period_index - 1)
-        _save(script_name, section)
+        slot = checked_period(account, period_index, expected_count, expected_start, expected_end)
+        account.forbid_periods.pop(slot)
+        edit.save(section)
         return True
 
 
     @router.put(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}/forbid-periods/default')
     async def reset_forbid_periods(script_name: str, account_index: int):
         _require_forbid_periods()
-        section = _section(script_name)
+        edit = _begin_edit(script_name)
+        section = edit.section
         _account(section, account_index).forbid_periods = []
-        _save(script_name, section)
+        edit.save(section)
         return True
 
 
     @router.post(f'/{{script_name}}/{spec.api_prefix}/accounts/{{account_index}}/forbid-periods/copy')
     async def copy_forbid_periods(script_name: str, account_index: int, target_account_indexes: str):
         _require_forbid_periods()
-        section = _section(script_name)
+        edit = _begin_edit(script_name)
+        section = edit.section
         source = _account(section, account_index)
         targets = _parse_target_indexes(target_account_indexes)
         copied = 0
@@ -562,7 +540,7 @@ def create_account_scheduler_router(spec: AccountSchedulerRouterSpec) -> APIRout
             copied += 1
         if not copied:
             raise HTTPException(status_code=400, detail="没有可复制的目标账号")
-        _save(script_name, section)
+        edit.save(section)
         return True
 
     return router

@@ -4,6 +4,7 @@ import copy
 from fastapi import HTTPException
 from pydantic import BaseModel
 
+from module.config.multi_account_task_progress import reconcile_normal_account_completion
 from module.config.utils import convert_to_underscore
 from module.server.multi_account_copy_service import copy_task_configuration
 from module.server.multi_account_task_config_service import task_account
@@ -37,6 +38,7 @@ def copy_account_tasks(section, account_index: int, request: CopyAccountTasksReq
     for index in targets:
         account = task_account(candidate, index)
         existing = {convert_to_underscore(task.task_name): task for task in account.task_list}
+        before_enabled = set(account.task_names)
         selected_tasks = []
         for task in selected:
             key = convert_to_underscore(task.task_name)
@@ -47,5 +49,8 @@ def copy_account_tasks(section, account_index: int, request: CopyAccountTasksReq
             selected_tasks.append(target)
         account.task_list = [task for task in account.task_list
                              if convert_to_underscore(task.task_name) not in selected_keys] + selected_tasks
+        after_enabled = set(account.task_names)
+        if after_enabled != before_enabled:
+            reconcile_normal_account_completion(account, invalidate_on_incomplete=bool(after_enabled - before_enabled))
         copied[index] = [task.task_name for task in selected]
     return candidate, {"success": True, "copied": copied, "failed": {}}

@@ -1,6 +1,6 @@
 """Common fixed-time group adapter; outer scheduler and persistence stay mode-specific."""
 import re
-from datetime import datetime
+from datetime import datetime, time
 from typing import Any, Callable
 
 from fastapi import HTTPException
@@ -72,6 +72,7 @@ def serialize_group(group: Any, *, display_name: Callable[[str], str], default_n
         "name": group.name or default_name,
         "enable": scheduler.enable,
         "run_time": scheduler.server_update.strftime("%H:%M"),
+        "uses_date_rule": scheduler.server_update != time(hour=9),
         "schedule_mode": getattr(scheduler.schedule_mode, "value", scheduler.schedule_mode),
         "interval_days": scheduler.delay_date,
         "weekdays": scheduler.weekdays,

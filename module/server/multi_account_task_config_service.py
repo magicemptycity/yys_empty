@@ -7,9 +7,13 @@ from typing import Any
 from fastapi import HTTPException
 from pydantic import BaseModel
 
-from module.config.utils import convert_to_underscore
+from module.config.model_overrides import model_with_field_overrides
+from module.config.multi_account_scheduler import resolve_independent_scheduler, save_independent_schedule
+from module.config.utils import WEEK_DRAW_FIELDS, WEEK_RULE_FIELDS, apply_week_rule_edit, convert_to_underscore
+from module.server.multi_account_identity import resolve_row as task_account
 from module.server.main_manager import mm
-from tasks.Component.config_base import TimeDelta
+from tasks.Component.config_base import TimeDelta, format_timedelta
+from tasks.Component.config_scheduler import Scheduler
 
 
 def has_task_script(task_name: str) -> bool:
@@ -40,30 +44,24 @@ def public_account(library, identifier: str):
     return account
 
 
-def task_account(section, account_index: int):
-    accounts = [
-        item for item in section.account_list
-        if item.public_account_identifier.strip()
-    ]
-    if account_index < 1 or account_index > len(accounts):
-        raise HTTPException(status_code=404, detail="运行账号不存在")
-    return accounts[account_index - 1]
-
-
 def serialize_group(group: BaseModel) -> list[dict]:
     schema = group.__class__.model_json_schema()
-    values = group.model_dump()
+    is_scheduler = isinstance(group, Scheduler)
+    values = group.model_dump(context={"hide": is_scheduler})
     definitions = schema.get("$defs", {})
     result: list[dict] = []
     for name, definition in schema.get("properties", {}).items():
-        if "default" not in definition:
+        if is_scheduler and values.get(name) == 0xABCDEF:
             continue
+        if "default" not in definition and not (is_scheduler and name == "random_weekdays"):
+            continue
+        default = [] if is_scheduler and name == "random_weekdays" else definition["default"]
         item = {
             "name": name,
             "title": definition.get("title", name),
             "description": definition.get("description", ""),
-            "default": definition["default"],
-            "value": values.get(name, definition["default"]),
+            "default": default,
+            "value": values.get(name, default),
             "type": definition.get("type", "enum"),
         }
         ref = definition.get("$ref")
@@ -105,15 +103,34 @@ def convert_argument(types: str, value):
     if types == "time_delta":
         day, clock = value.strip().split(maxsplit=1)
         parsed = datetime.strptime(clock, "%H:%M:%S")
-        return TimeDelta(
+        # Private override dictionaries are JSON data, not typed Scheduler fields.
+        return format_timedelta(TimeDelta(
             days=int(day), hours=parsed.hour, minutes=parsed.minute, seconds=parsed.second
-        )
+        ))
     if types == "weekday_multi":
         days = sorted({int(item.strip()) for item in str(value).split(",") if item.strip()})
         if any(day < 1 or day > 7 for day in days):
             raise ValueError("weekday must be between 1 and 7")
         return days
     return value
+
+
+def edit_independent_scheduler(entry, public_scheduler, field, types, value):
+    """Edit a private Scheduler as OAS would; store only the edit and derived timing state."""
+    try:
+        current = resolve_independent_scheduler(public_scheduler, entry)
+        scheduler = model_with_field_overrides(current, {field: convert_argument(types, value)})
+        private = entry.private_config.setdefault("scheduler", {})
+        if field in WEEK_RULE_FIELDS:
+            apply_week_rule_edit(scheduler, field)
+            # Unlike a runtime draw, clearing a rule must also persist its empty state.
+            private.update(scheduler.model_dump(mode="json", include=set(WEEK_DRAW_FIELDS)))
+        private[field] = scheduler.model_dump(mode="json", include={field})[field]
+        if field == "next_run" or scheduler.next_run != current.next_run:
+            save_independent_schedule(entry, scheduler.next_run)
+        return scheduler
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=f"调度器参数无效：{exc}") from exc
 
 
 def default_private_config(

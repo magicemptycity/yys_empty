@@ -9,12 +9,13 @@ from module.config.multi_account_scheduler import earliest_account_run
 from module.config.utils import convert_to_underscore
 from module.server.multi_account_copy_service import copy_task_configuration, copy_timed_task_configuration
 from tasks.Component.MultiAccount.multi_account_config import find_account
+from module.server.multi_account_identity import validate_refs
 from module.server.multi_account_task_config_service import task_account
 
 
 def add_account(section: Any, source: Any, account_factory: Callable[[], Any]) -> bool:
     """Return whether the list changed. Duplicate identifiers are a no-op."""
-    if any(item.public_account_identifier == source.identifier for item in section.account_list):
+    if find_account(section, source.identifier) is not None:
         return False
     account = account_factory()
     account.sync_public_account(source)
@@ -43,6 +44,7 @@ def save_account_enabled(config, feature, account_index, enable, identifier=None
         identifier = task_account(section, account_index).public_account_identifier
 
     def apply(section, model):
+        validate_refs(section)
         account = find_account(section, identifier)
         if account is None:
             raise HTTPException(status_code=404, detail="运行账号已删除或重命名，请刷新")
@@ -98,6 +100,7 @@ def save_independent_task_copy(config, feature, account_index: int,
         return next((e for e in account.task_list if convert_to_underscore(e.task_name) == key), None)
 
     def apply(latest, model):
+        validate_refs(latest)
         # Resolve stable account identities again under the file lock. In particular,
         # don't roll back progress just saved by a running task on a target account.
         source = find_account(latest, source_id)

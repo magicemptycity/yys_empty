@@ -3,12 +3,15 @@ from contextvars import ContextVar
 import re
 from datetime import datetime
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ValidationError
 
 from module.config.model_overrides import model_with_group_overrides
 from module.config.multi_account_task_progress import reconcile_normal_account_completion
 from module.config.utils import convert_to_underscore
+from module.server.multi_account_identity import account_request, validate_refs
+from module.server.multi_account_schedule_views import normal_account_view
+from module.server.multi_account_section_edit import AccountSectionEdit
 from module.server.api_logger import ApiLoggingRoute
 from module.server.multi_account_account_write_service import (
     add_account as _add_account,
@@ -21,7 +24,7 @@ from module.server.multi_account_task_write_service import (
 )
 from module.server.multi_account_task_list_service import reorder_enabled_tasks as _reorder_enabled_tasks
 from module.server.multi_account_progress_service import (
-    editable_daily_progress, save_daily_task_status,
+    save_daily_task_status,
 )
 from module.server.multi_account_copy_router_factory import register_normal_account_copy_route
 from module.server.multi_account_normal_copy import CopyAccountTasksRequest
@@ -49,58 +52,35 @@ from tasks.MultiAccountTaskOrchestration.config import (
 from tasks.MultiAccountTaskOrchestration.task_name_resolver import TASK_NAME_ALIASES, TaskNameResolver
 
 
-multi_account_repeat_new_normal_app = APIRouter(route_class=ApiLoggingRoute)
+multi_account_repeat_new_normal_app = APIRouter(route_class=ApiLoggingRoute, dependencies=[Depends(account_request)])
 # When a collection instance delegates to these normal-mode routes, keep the
 # selected instance scoped to this request. Ordinary routes remain unaffected.
 _active_collection_instance: ContextVar[str | None] = ContextVar(
     "normal_collection_instance", default=None
 )
-_edit_base = ContextVar("normal_collection_edit_base", default=None)
 
 
-def _section(script_name: str):
+def _section(script_name: str, *, model=None):
+    if model is None:
+        model = mm.config_cache(script_name).model
     instance_id = _active_collection_instance.get()
     if instance_id is not None:
         from tasks.MultiAccountRepeatNewCollection.service import get_instance
-        collection = mm.config_cache(script_name).model.multi_account_repeat_new_collection
+        collection = model.multi_account_repeat_new_collection
         try:
             return get_instance(collection, instance_id).normal
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-    section = getattr(mm.config_cache(script_name).model, "multi_account_repeat_new_normal", None)
+    section = getattr(model, "multi_account_repeat_new_normal", None)
     if section is None:
         raise HTTPException(status_code=404, detail="当前配置没有多账号多任务新")
     return section
 
 
-def _section_for_edit(script_name: str):
-    section = _section(script_name)
-    if _active_collection_instance.get() is not None:
-        _edit_base.set(section.model_dump())
-    return section
-
-
-def _library(script_name: str):
-    library = getattr(mm.config_cache(script_name).model, "multi_account_shared_accounts", None)
-    if library is None:
-        raise HTTPException(status_code=404, detail="当前配置没有公共账号库")
-    return library
-
-
-def _save(script_name: str, **fields) -> None:
+def _begin_edit(script_name: str):
     instance_id = _active_collection_instance.get()
-    if instance_id is not None and "multi_account_repeat_new_normal" in fields:
-        from module.server.multi_account_repeat_new_collection_router import _edit, _instance
-
-        def change(collection):
-            item = _instance(collection, instance_id)
-            if item.normal.model_dump() != _edit_base.get():
-                raise HTTPException(status_code=409, detail="该集合的设置或运行进度已变化，请刷新后重试")
-            item.normal = fields["multi_account_repeat_new_normal"]
-
-        _edit(script_name, change, sync_schedule=True)
-        return
-    mm.config_cache(script_name).save_selected_fields(fields)
+    key = 'multi_account_repeat_new_collection' if instance_id is not None else 'multi_account_repeat_new_normal'
+    return AccountSectionEdit(mm.config_cache(script_name), FEATURE_BY_KEY[key], instance_id)
 
 
 async def _broadcast_schedule(script_name: str) -> None:
@@ -227,70 +207,9 @@ def _default_private_config(script_name: str, task_name: str) -> dict:
 
 @multi_account_repeat_new_normal_app.get('/{script_name}/multi_account_repeat_new_normal/accounts')
 async def list_task_accounts(script_name: str, account_index: int | None = None, summary: bool = False):
-    section = _section(script_name)
-    accounts = []
-    for index, item in enumerate([entry for entry in section.account_list if entry.public_account_identifier.strip()], start=1):
-        if account_index is not None and index != account_index:
-            continue
-        completed = set(item.completed_task_names)
-        failed = set(item.failed_task_names)
-        unfinished = set(item.unfinished_task_names)
-        # 旧的完成清单可能来自昨天；只有当天记录过进度才用于页面状态。
-        progress_is_today = item.task_progress_time.date() == datetime.now().date()
-        if summary:
-            enabled_tasks = [task for task in item.task_list if task.task_name and task.enable]
-            status = lambda task: (
-                "failed" if progress_is_today and task.task_name in failed
-                else "unfinished" if progress_is_today and task.task_name in unfinished
-                else "completed" if progress_is_today and task.task_name in completed
-                else "pending"
-            )
-            accounts.append({
-                "index": index,
-                "public_account_identifier": item.public_account_identifier,
-                "character": item.character,
-                "svr": item.svr,
-                "account": item.account,
-                "account_alias": item.account_alias,
-                "apple_or_android": item.apple_or_android,
-                "enabled": item.enabled,
-                "last_complete_time": item.last_complete_time.isoformat(sep=" ", timespec="seconds"),
-                "task_progress_time": item.task_progress_time.isoformat(sep=" ", timespec="seconds"),
-                "task_progress": editable_daily_progress(item, is_today=progress_is_today),
-                "enabled_task_count": len(enabled_tasks),
-                "completed_task_count": sum(status(task) == "completed" for task in enabled_tasks),
-                "failed_task_count": sum(status(task) in {"failed", "unfinished"} for task in enabled_tasks),
-            })
-            continue
-        accounts.append({
-            "index": index,
-            "public_account_identifier": item.public_account_identifier,
-            "character": item.character,
-            "svr": item.svr,
-            "account": item.account,
-            "account_alias": item.account_alias,
-            "apple_or_android": item.apple_or_android,
-            "enabled": item.enabled,
-            "last_complete_time": item.last_complete_time.isoformat(sep=" ", timespec="seconds"),
-            "task_progress_time": item.task_progress_time.isoformat(sep=" ", timespec="seconds"),
-            "task_progress": editable_daily_progress(item, is_today=progress_is_today),
-            "tasks": [
-                {
-                    "task_name": task.task_name,
-                    "task_display_name": _task_display_name(task.task_name),
-                    "enabled": task.enable,
-                    "has_private_config": bool(task.private_config),
-                    "status": (
-                        "failed" if progress_is_today and task.task_name in failed
-                        else "unfinished" if progress_is_today and task.task_name in unfinished
-                        else "completed" if progress_is_today and task.task_name in completed
-                        else "pending"
-                    ),
-                }
-                for task in item.task_list if task.task_name
-            ],
-        })
-    return {"accounts": accounts}
+    model = mm.config_cache(script_name).model
+    section = _section(script_name, model=model)
+    return normal_account_view(model, section, account_index, summary, _task_display_name)
 
 
 list_task_account_summaries, get_task_account = register_account_read_routes(
@@ -302,10 +221,11 @@ list_task_account_summaries, get_task_account = register_account_read_routes(
 
 @multi_account_repeat_new_normal_app.post('/{script_name}/multi_account_repeat_new_normal/accounts')
 async def add_task_account(script_name: str, public_account_identifier: str):
-    section = _section_for_edit(script_name)
-    source = _public_account(_library(script_name), public_account_identifier)
+    edit = _begin_edit(script_name)
+    section = edit.section
+    source = _public_account(edit.config.model.multi_account_shared_accounts, public_account_identifier)
     if _add_account(section, source, MultiAccountRepeatNewAccount):
-        _save(script_name, multi_account_repeat_new_normal=section)
+        edit.save(section)
     return True
 
 
@@ -324,6 +244,7 @@ async def set_task_account_enabled(script_name: str, account_index: int, enable:
             if instance is None:
                 raise HTTPException(status_code=404, detail="集合实例已删除")
             section = instance.normal
+        validate_refs(section)
         account = section.find_account(identifier)
         if account is None:
             raise HTTPException(status_code=404, detail="运行账号已删除或重命名，请刷新")
@@ -344,42 +265,46 @@ async def delete_task_account(script_name: str, identifier: str):
 
 @multi_account_repeat_new_normal_app.post('/{script_name}/multi_account_repeat_new_normal/accounts/{account_index}/tasks')
 async def add_task(script_name: str, account_index: int, task_name: str):
-    section = _section_for_edit(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     key = _validate_task_name(script_name, task_name)
     if _add_task_entry(account, key, MultiAccountRepeatNewTask, mode="normal"):
         reconcile_normal_account_completion(account)
-        _save(script_name, multi_account_repeat_new_normal=section)
+        edit.save(section)
     return True
 
 @multi_account_repeat_new_normal_app.put('/{script_name}/multi_account_repeat_new_normal/accounts/{account_index}/tasks/order')
 async def reorder_tasks(script_name: str, account_index: int, task_names: str):
     """保存已启用任务的执行顺序，不触碰停用任务及其私有配置。"""
-    section = _section_for_edit(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     account.task_list = _reorder_enabled_tasks(account.task_list, task_names)
-    _save(script_name, multi_account_repeat_new_normal=section)
+    edit.save(section)
     return True
 
 
 @multi_account_repeat_new_normal_app.delete('/{script_name}/multi_account_repeat_new_normal/accounts/{account_index}/tasks/{task_name}')
 async def delete_task(script_name: str, account_index: int, task_name: str):
-    section = _section_for_edit(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     entry = _task_entry(account, task_name)
     _delete_task_entry(account, entry, mode="normal")
     reconcile_normal_account_completion(account, invalidate_on_incomplete=False)
-    _save(script_name, multi_account_repeat_new_normal=section)
+    edit.save(section)
     return True
 
 @multi_account_repeat_new_normal_app.put('/{script_name}/multi_account_repeat_new_normal/accounts/{account_index}/tasks/{task_name}/enable')
 async def set_task_enable(script_name: str, account_index: int, task_name: str, value: str):
-    section = _section_for_edit(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     enabled = _convert_argument("boolean", value)
     _task_entry(account, task_name).enable = enabled
     reconcile_normal_account_completion(account, invalidate_on_incomplete=enabled)
-    _save(script_name, multi_account_repeat_new_normal=section)
+    edit.save(section)
     return True
 
 
@@ -402,7 +327,8 @@ async def set_account_task_progress(
     unfinished_task_list: str = "",
 ):
     """Bulk-edit normal-mode recovery lists with alias validation and exclusive task states."""
-    section = _section_for_edit(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     completed = _parse_account_progress_task_names(account, completed_task_list, "已完成任务列表")
     failed = _parse_account_progress_task_names(account, failed_task_list, "失败任务列表")
@@ -415,13 +341,14 @@ async def set_account_task_progress(
     completed = [name for name in completed if name not in recovery_set]
     _save_account_task_progress(account, completed, failed, unfinished)
     reconcile_normal_account_completion(account)
-    _save(script_name, multi_account_repeat_new_normal=section)
+    edit.save(section)
     return True
 
 
 @multi_account_repeat_new_normal_app.put('/{script_name}/multi_account_repeat_new_normal/accounts/{account_index}/last-complete-time')
 async def set_account_last_complete_time(script_name: str, account_index: int, value: str):
-    section = _section_for_edit(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     try:
         parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
         if parsed.tzinfo is not None:
@@ -429,18 +356,19 @@ async def set_account_last_complete_time(script_name: str, account_index: int, v
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="完成时间格式错误，应为 YYYY-MM-DD HH:MM:SS") from exc
     _task_account(section, account_index).last_complete_time = parsed
-    _save(script_name, multi_account_repeat_new_normal=section)
+    edit.save(section)
     return True
 
 
 @multi_account_repeat_new_normal_app.post('/{script_name}/multi_account_repeat_new_normal/accounts/{account_index}/rerun')
 async def rerun_account_tasks(script_name: str, account_index: int):
     """Make one account eligible for a complete normal-mode run while retaining all task/private settings."""
-    section = _section_for_edit(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     account.last_complete_time = datetime(2023, 1, 1)
     _save_account_task_progress(account, [], [], [])
-    _save(script_name, multi_account_repeat_new_normal=section)
+    edit.save(section)
     return True
 
 
@@ -455,7 +383,8 @@ async def get_public_args(script_name: str):
 
 @multi_account_repeat_new_normal_app.put('/{script_name}/multi_account_repeat_new_normal/public-args/{group}/{argument}/value')
 async def set_public_arg(script_name: str, group: str, argument: str, types: str, value):
-    section = _section_for_edit(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     group_name = convert_to_underscore(group)
     if group_name not in {"scheduler", "multi_account_repeat_new_config"}:
         raise HTTPException(status_code=400, detail="不支持修改该公共配置")
@@ -466,7 +395,7 @@ async def set_public_arg(script_name: str, group: str, argument: str, types: str
         })
     except (ValidationError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"公共参数无效：{exc}") from exc
-    _save(script_name, multi_account_repeat_new_normal=candidate)
+    edit.save(candidate)
     await _broadcast_schedule(script_name)
     return True
 
@@ -495,7 +424,8 @@ async def get_private_args(script_name: str, account_index: int, task_name: str)
 
 @multi_account_repeat_new_normal_app.put('/{script_name}/multi_account_repeat_new_normal/accounts/{account_index}/tasks/{task_name}/{group}/{argument}/value')
 async def set_private_arg(script_name: str, account_index: int, task_name: str, group: str, argument: str, types: str, value):
-    section = _section_for_edit(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     if convert_to_underscore(group) == "scheduler":
         raise HTTPException(status_code=400, detail="不能在私有配置中修改调度参数")
@@ -510,7 +440,7 @@ async def set_private_arg(script_name: str, account_index: int, task_name: str, 
         if mode is None:
             raise HTTPException(status_code=400, detail="配置来源无效")
         entry.config_mode = mode
-        _save(script_name, multi_account_repeat_new_normal=section)
+        edit.save(section)
         return True
     if getattr(entry.config_mode, "value", entry.config_mode) != "private":
         raise HTTPException(status_code=400, detail="当前使用公共配置，请先切换为私有配置")
@@ -522,7 +452,7 @@ async def set_private_arg(script_name: str, account_index: int, task_name: str, 
     except (ValidationError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"私有参数无效：{exc}") from exc
     entry.private_config = private
-    _save(script_name, multi_account_repeat_new_normal=section)
+    edit.save(section)
     return True
 
 
@@ -534,7 +464,8 @@ async def copy_private_args_to_accounts(
         target_account_indexes: str,
 ):
     """复制当前账号该任务的私有覆盖配置，不复制任务状态与调度信息。"""
-    section = _section_for_edit(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     source_account = _task_account(section, account_index)
     source_entry = _task_entry(source_account, task_name)
     try:
@@ -566,18 +497,20 @@ async def copy_private_args_to_accounts(
             # 目标账号未配置此任务时，先创建任务项，默认状态不继承源账号。
             target_entry = MultiAccountRepeatNewTask(task_name=source_entry.task_name)
             target_account.task_list.append(target_entry)
+            reconcile_normal_account_completion(target_account)
         target_entry.config_mode = source_entry.config_mode
         target_entry.private_config = copy.deepcopy(source_entry.private_config)
         copied_count += 1
     if not copied_count:
         raise HTTPException(status_code=400, detail="没有可复制的目标账号")
-    _save(script_name, multi_account_repeat_new_normal=section)
+    edit.save(section)
     return True
 
 
 @multi_account_repeat_new_normal_app.put('/{script_name}/multi_account_repeat_new_normal/accounts/{account_index}/tasks/{task_name}/private/default')
 async def reset_private_args_to_default(script_name: str, account_index: int, task_name: str):
-    section = _section_for_edit(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     entry = _find_task_entry(_task_account(section, account_index), task_name)
     # 未启用且未保存过私有配置时，本来就在使用默认值，无需制造任务项。
     if entry is None:
@@ -590,7 +523,7 @@ async def reset_private_args_to_default(script_name: str, account_index: int, ta
     except (ValidationError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"默认私有参数无效：{exc}") from exc
     entry.private_config = private
-    _save(script_name, multi_account_repeat_new_normal=section)
+    edit.save(section)
     return True
 
 
@@ -598,6 +531,5 @@ async def reset_private_args_to_default(script_name: str, account_index: int, ta
 
 copy_account_tasks_to_accounts = register_normal_account_copy_route(
     multi_account_repeat_new_normal_app, FEATURE_BY_KEY["multi_account_repeat_new_normal"],
-    load=lambda name: _section_for_edit(name),
-    save=lambda name, candidate: _save(name, multi_account_repeat_new_normal=candidate),
+    begin_edit=_begin_edit,
 )

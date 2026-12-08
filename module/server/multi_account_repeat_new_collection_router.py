@@ -1,5 +1,5 @@
 """Named normal instances and their shared normal-mode account protocol."""
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.routing import APIRoute
@@ -11,7 +11,7 @@ from module.server.main_manager import mm
 from module.server import multi_account_repeat_new_normal_router as normal_routes
 from tasks.Component.config_scheduler import Scheduler
 from tasks.MultiAccountRepeatNewCollection.service import (
-    add_instance, copy_instance, delete_instance, get_instance, rename_instance,
+    add_instance, copy_instance, delete_instance, get_instance, next_instance_run, rename_instance, sync_collection_schedule,
 )
 
 multi_account_repeat_new_collection_app = APIRouter(route_class=ApiLoggingRoute)
@@ -50,12 +50,13 @@ def _edit(script_name, change, *, sync_schedule=False):
 
     def apply(section):
         nonlocal result
+        previous_run = next_instance_run(section) if sync_schedule else None
         try:
             result = change(section)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if sync_schedule:
-            _sync_outer(section)
+            sync_collection_schedule(section, previous_run=previous_run)
         return section
 
     mm.config_cache(script_name).update_selected_field("multi_account_repeat_new_collection", apply)
@@ -69,13 +70,6 @@ async def _broadcast_schedule(script_name: str) -> None:
     config = mm.config_cache(script_name)
     config.get_next()
     await process.broadcast_state({"schedule": config.get_schedule_data()})
-
-
-def _sync_outer(section) -> None:
-    next_runs = [item.normal.scheduler.next_run for item in section.instance_list
-                 if item.normal.scheduler.enable]
-    section.scheduler.enable = bool(next_runs)
-    section.scheduler.next_run = min(next_runs) if next_runs else datetime.now() + timedelta(days=1)
 
 
 def _last_run(item) -> tuple[datetime | None, str | None]:
@@ -193,15 +187,16 @@ async def quick_schedule(script_name: str, instance_id: str, run_now: bool = Tru
     return _summary(item)
 
 
+async def _validate_normal_instance(script_name: str, instance_id: str):
+    _instance(_section(script_name), instance_id)
+
+
 async def _normal_instance_context(script_name: str, instance_id: str):
     # FastAPI's yield dependency restores context even if the endpoint fails.
-    _instance(_section(script_name), instance_id)
     token = normal_routes._active_collection_instance.set(instance_id)
-    base_token = normal_routes._edit_base.set(None)
     try:
         yield
     finally:
-        normal_routes._edit_base.reset(base_token)
         normal_routes._active_collection_instance.reset(token)
 
 
@@ -215,8 +210,12 @@ for _route in normal_routes.multi_account_repeat_new_normal_app.routes:
         BASE + "/instances/{instance_id}/normal",
         1,
     )
+    # These views already resolve the instance and the public switches from one snapshot.
+    guards = [] if _route.endpoint in (
+        normal_routes.list_task_accounts, normal_routes.list_task_account_summaries, normal_routes.get_task_account,
+    ) else [Depends(_validate_normal_instance)]
     multi_account_repeat_new_collection_app.add_api_route(
         _path, _route.endpoint, methods=list(_route.methods),
-        dependencies=[Depends(_normal_instance_context), *_route.dependencies],
+        dependencies=[*guards, Depends(_normal_instance_context), *_route.dependencies],
         name="collection_" + _route.name,
     )

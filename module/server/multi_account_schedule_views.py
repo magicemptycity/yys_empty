@@ -5,6 +5,7 @@ from datetime import datetime
 from module.config.multi_account_scheduler import resolve_independent_scheduler
 from module.config.multi_account_task_progress import task_local_status_today
 from module.config.utils import convert_to_underscore
+from module.server.multi_account_progress_service import editable_daily_progress
 from module.server.multi_account_group_adapter import group_sort_key, serialize_group
 from module.server.multi_account_schedule_summary import schedule_item_metrics
 
@@ -15,12 +16,40 @@ def account_rows(model, section, account_index):
     rows = (row for row in section.account_list if row.public_account_identifier.strip())
     for index, row in enumerate(rows, 1):
         if account_index is None or account_index == index:
-            runnable = row.enabled and row.is_valid() and public.get(row.public_account_identifier.strip(), False)
+            shared_enabled = public.get(row.public_account_identifier.strip())
+            # A missing public link is not an explicit off switch. It is still not runnable.
+            runnable = row.enabled and row.is_valid() and shared_enabled is True
             yield row, runnable, {
                 'index': index, 'public_account_identifier': row.public_account_identifier,
                 'character': row.character, 'svr': row.svr, 'account': row.account,
                 'account_alias': row.account_alias, 'apple_or_android': row.apple_or_android, 'enabled': row.enabled,
+                'shared_account_enabled': shared_enabled,
             }
+
+
+def normal_account_view(model, section, account_index, summary, display_name):
+    today = datetime.now().date()
+    accounts = []
+    for row, _, identity in account_rows(model, section, account_index):
+        current = row.task_progress_time.date() == today
+        statuses = {}
+        if current:
+            # Preserve precedence when old records mention a task in multiple lists.
+            for names, status in ((row.completed_task_names, 'completed'), (row.unfinished_task_names, 'unfinished'),
+                                  (row.failed_task_names, 'failed')):
+                statuses.update(dict.fromkeys(names, status))
+        item = {**identity, 'last_complete_time': stamp(row.last_complete_time), 'task_progress_time': stamp(row.task_progress_time),
+                'task_progress': editable_daily_progress(row, is_today=current)}
+        if summary:
+            enabled = [statuses.get(t.task_name) for t in row.task_list if t.task_name and t.enable]
+            item.update(enabled_task_count=len(enabled), completed_task_count=enabled.count('completed'),
+                        failed_task_count=sum(s in ('failed', 'unfinished') for s in enabled))
+        else:
+            item['tasks'] = [{'task_name': t.task_name, 'task_display_name': display_name(t.task_name),
+                              'enabled': t.enable, 'has_private_config': bool(t.private_config),
+                              'status': statuses.get(t.task_name, 'pending')} for t in row.task_list if t.task_name]
+        accounts.append(item)
+    return {'accounts': accounts}
 
 
 def entry_scheduler(model, entry):

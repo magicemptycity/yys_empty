@@ -2,17 +2,18 @@ import copy
 import re
 from datetime import datetime
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ValidationError
 
 from module.config.model_overrides import model_with_group_overrides
-from module.config.multi_account_scheduler import set_timed_next_run, quick_schedule_next_run
+from module.config.multi_account_scheduler import set_timed_next_run, quick_schedule_next_run, save_independent_schedule
 from module.config.utils import (
     convert_to_underscore,
 )
-from module.config.multi_account_scheduler import earliest_account_run
+from module.server.multi_account_identity import account_request
+from module.server.multi_account_section_edit import AccountSectionEdit
 from module.server.api_logger import ApiLoggingRoute
-from module.server.multi_account_schedule_commit import broadcast_schedule_overview, commit_schedule_change
+from module.server.multi_account_schedule_commit import broadcast_schedule_overview
 from module.server.multi_account_copy_service import copy_timed_task_configuration
 from module.server.multi_account_account_write_service import (
     add_account as _add_account,
@@ -39,6 +40,7 @@ from module.server.multi_account_task_config_service import (
     convert_argument as _convert_argument,
     default_private_config as _build_default_private_config,
     default_task_args as _default_task_args,
+    edit_independent_scheduler,
     find_group as _find_group,
     has_task_script as _has_task_script,
     public_account as _public_account,
@@ -55,7 +57,7 @@ from tasks.Component.config_base import TimeDelta
 from tasks.MultiAccountRepeatTimed.task_name_resolver import TASK_NAME_ALIASES, TaskNameResolver
 
 
-multi_account_repeat_timed_app = APIRouter(route_class=ApiLoggingRoute)
+multi_account_repeat_timed_app = APIRouter(route_class=ApiLoggingRoute, dependencies=[Depends(account_request)])
 
 
 class CopyTimedAccountTasksRequest(BaseModel):
@@ -73,15 +75,8 @@ def _section(script_name: str, *, model=None):
     return section
 
 
-def _library(script_name: str):
-    library = getattr(mm.config_cache(script_name).model, "multi_account_shared_accounts", None)
-    if library is None:
-        raise HTTPException(status_code=404, detail="当前配置没有公共账号库")
-    return library
-
-
-def _save(script_name: str, **fields) -> None:
-    mm.config_cache(script_name).save_selected_fields(fields)
+def _begin_edit(script_name: str):
+    return AccountSectionEdit(mm.config_cache(script_name), FEATURE_BY_KEY["multi_account_repeat_timed"])
 
 
 async def _broadcast_multi_account_overview(script_name: str) -> None:
@@ -101,28 +96,11 @@ def _scheduler_next_run(scheduler, *, run_now: bool) -> datetime:
     return quick_schedule_next_run(scheduler, run_now=run_now)
 
 
-def _refresh_outer_scheduler(script_name: str, section) -> None:
-    """保存前刷新外层任务时间，使其始终指向账号任务的最早时间。"""
-    target = earliest_account_run(section, mm.config_cache(script_name).model, "timed")
-    section.scheduler.next_run = (target or datetime.max).replace(microsecond=0)
-
-
-def _save_timed_section(script_name: str, section) -> None:
-    """保存定时版配置，并同步外层多账号任务的 next_run。"""
-    _refresh_outer_scheduler(script_name, section)
-    _save(script_name, multi_account_repeat_timed=section)
-
-
-
 def _task_display_name(task_name: str) -> str:
     """返回任务在多账号页面使用的中文显示名称，内部任务标识仍保持不变。"""
     canonical_name = TaskNameResolver.resolve(task_name) or task_name.strip()
     aliases = TASK_NAME_ALIASES.get(canonical_name, [])
     return aliases[0] if aliases else canonical_name
-
-
-
-
 
 
 def _find_task_entry(account: MultiAccountRepeatTimedAccount, task_name: str) -> MultiAccountRepeatTimedTask | None:
@@ -155,16 +133,6 @@ def _ensure_disabled_task_entry(
     return entry
 
 
-
-
-
-
-
-
-
-
-
-
 def _default_private_config(script_name: str, task_name: str) -> dict:
     return _build_default_private_config(
         script_name, task_name, include_scheduler=True
@@ -190,10 +158,11 @@ list_task_account_summaries, get_task_account = register_account_read_routes(
 
 @multi_account_repeat_timed_app.post('/{script_name}/multi_account_repeat_timed/accounts')
 async def add_task_account(script_name: str, public_account_identifier: str):
-    section = _section(script_name)
-    source = _public_account(_library(script_name), public_account_identifier)
+    edit = _begin_edit(script_name)
+    section = edit.section
+    source = _public_account(edit.config.model.multi_account_shared_accounts, public_account_identifier)
     if _add_account(section, source, MultiAccountRepeatTimedAccount):
-        _save_timed_section(script_name, section)
+        edit.save(section)
         await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -216,31 +185,34 @@ async def delete_task_account(script_name: str, identifier: str):
 
 @multi_account_repeat_timed_app.post('/{script_name}/multi_account_repeat_timed/accounts/{account_index}/tasks')
 async def add_task(script_name: str, account_index: int, task_name: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     key = _validate_task_name(script_name, task_name)
     if _add_task_entry(account, key, MultiAccountRepeatTimedTask, mode="timed"):
-        _save_timed_section(script_name, section)
+        edit.save(section)
         await _broadcast_multi_account_overview(script_name)
     return True
 
 @multi_account_repeat_timed_app.delete('/{script_name}/multi_account_repeat_timed/accounts/{account_index}/tasks/{task_name}')
 async def delete_task(script_name: str, account_index: int, task_name: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     entry = _task_entry(account, task_name)
     # DELETE retains the private scheduler and other task configuration.
     _delete_task_entry(account, entry, mode="timed")
-    _save_timed_section(script_name, section)
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
 @multi_account_repeat_timed_app.put('/{script_name}/multi_account_repeat_timed/accounts/{account_index}/tasks/{task_name}/enable')
 async def set_task_enable(script_name: str, account_index: int, task_name: str, value: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     entry = _task_entry(_task_account(section, account_index), task_name)
     _set_private_scheduler_enabled(entry.private_config, _convert_argument("boolean", value))
-    _save_timed_section(script_name, section)
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -253,14 +225,15 @@ async def quick_schedule_task(
     run_now: bool = True,
 ):
     """提供与 OAS 任务行相同的立即执行/立即等待快捷调度。"""
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     entry = _task_entry(_task_account(section, account_index), task_name)
     scheduler = _entry_scheduler(script_name, entry)
     if scheduler is None:
         raise HTTPException(status_code=400, detail="任务调度器不存在")
     next_run = _scheduler_next_run(scheduler, run_now=run_now)
-    set_timed_next_run(entry, next_run)
-    _save_timed_section(script_name, section)
+    save_independent_schedule(entry, next_run, scheduler)
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -276,7 +249,8 @@ async def get_public_args(script_name: str):
 
 @multi_account_repeat_timed_app.put('/{script_name}/multi_account_repeat_timed/public-args/{group}/{argument}/value')
 async def set_public_arg(script_name: str, group: str, argument: str, types: str, value):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     group_name = convert_to_underscore(group)
     if group_name not in {"scheduler", "multi_account_repeat_timed_config"}:
         raise HTTPException(status_code=400, detail="不支持修改该公共配置")
@@ -287,7 +261,7 @@ async def set_public_arg(script_name: str, group: str, argument: str, types: str
         })
     except (ValidationError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"公共参数无效：{exc}") from exc
-    _save_timed_section(script_name, candidate)
+    edit.save(candidate)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -329,7 +303,8 @@ async def get_private_args(script_name: str, account_index: int, task_name: str)
 
 @multi_account_repeat_timed_app.put('/{script_name}/multi_account_repeat_timed/accounts/{account_index}/tasks/{task_name}/{group}/{argument}/value')
 async def set_private_arg(script_name: str, account_index: int, task_name: str, group: str, argument: str, types: str, value):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     task_config = getattr(mm.config_cache(script_name).model, convert_to_underscore(task_name), None)
     if not isinstance(task_config, BaseModel):
@@ -342,23 +317,23 @@ async def set_private_arg(script_name: str, account_index: int, task_name: str, 
         if mode is None:
             raise HTTPException(status_code=400, detail="配置来源无效")
         entry.config_mode = mode
-        _save_timed_section(script_name, section)
+        edit.save(section)
         return True
     if normalized_group != "scheduler" and getattr(entry.config_mode, "value", entry.config_mode) != "private":
         raise HTTPException(status_code=400, detail="当前使用公共配置，请先切换为私有配置")
-    private = copy.deepcopy(entry.private_config)
-    private.setdefault(convert_to_underscore(group), {})[convert_to_underscore(argument)] = _convert_argument(types, value)
-    candidate = task_config.__class__()
-    try:
-        candidate = model_with_group_overrides(candidate, private)
-    except (ValidationError, ValueError, TypeError) as exc:
-        raise HTTPException(status_code=400, detail=f"私有参数无效：{exc}") from exc
-    entry.private_config = private
-    # 私有 Scheduler 持有下次运行时间，任务项 next_run 仅保留兼容镜像。
-    scheduler_changed = convert_to_underscore(group) == "scheduler"
-    if scheduler_changed and convert_to_underscore(argument) == "next_run":
-        set_timed_next_run(entry, candidate.scheduler.next_run)
-    _save_timed_section(script_name, section)
+    scheduler_changed = normalized_group == "scheduler"
+    if scheduler_changed:
+        edit_independent_scheduler(entry, task_config.scheduler, normalized_argument, types, value)
+    else:
+        private = copy.deepcopy(entry.private_config)
+        private.setdefault(convert_to_underscore(group), {})[convert_to_underscore(argument)] = _convert_argument(types, value)
+        candidate = task_config.__class__()
+        try:
+            candidate = model_with_group_overrides(candidate, private)
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=f"私有参数无效：{exc}") from exc
+        entry.private_config = private
+    edit.save(section)
     if scheduler_changed:
         await _broadcast_multi_account_overview(script_name)
     return True
@@ -368,7 +343,8 @@ async def copy_account_tasks_to_accounts(
     script_name: str, account_index: int, request: CopyTimedAccountTasksRequest,
 ):
     """Atomically copy selected timed schedules, never copying runtime records."""
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     source = _task_account(section, account_index)
     keys = {convert_to_underscore(name.strip()) for name in request.task_names if name.strip()}
     entries = [entry for entry in source.task_list if convert_to_underscore(entry.task_name) in keys]
@@ -398,12 +374,8 @@ async def copy_account_tasks_to_accounts(
             copy_timed_task_configuration(entry, item)
             # Existing runtime state stays untouched; new items retain model defaults.
         copied[index] = [entry.task_name for entry in entries]
-    await commit_schedule_change(
-        script_name, candidate,
-        # The timed save wrapper already refreshes the outer scheduler.
-        save=_save_timed_section,
-        broadcast=_broadcast_multi_account_overview,
-    )
+    edit.save(candidate)
+    await _broadcast_multi_account_overview(script_name)
     return {"success": True, "copied": copied, "failed": {}}
 
 
@@ -423,7 +395,8 @@ async def copy_private_args_to_accounts(
 
 @multi_account_repeat_timed_app.put('/{script_name}/multi_account_repeat_timed/accounts/{account_index}/tasks/{task_name}/private/default')
 async def reset_private_args_to_default(script_name: str, account_index: int, task_name: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     entry = _find_task_entry(_task_account(section, account_index), task_name)
     # 未启用且从未保存过私有配置时，本来就在使用默认值。
     if entry is None:
@@ -439,7 +412,7 @@ async def reset_private_args_to_default(script_name: str, account_index: int, ta
         raise HTTPException(status_code=400, detail=f"默认私有参数无效：{exc}") from exc
     entry.private_config = private
     set_timed_next_run(entry, candidate.scheduler.next_run)
-    _save_timed_section(script_name, section)
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 

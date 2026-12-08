@@ -3,6 +3,7 @@ from typing import Awaitable, Callable
 
 from fastapi import APIRouter, HTTPException
 
+from module.server.multi_account_identity import check_row
 from module.server.multi_account_feature_registry import MultiAccountFeature
 
 
@@ -68,6 +69,7 @@ def register_account_read_routes(
         account = next((item for item in data["accounts"] if item["index"] == account_index), None)
         if account is None:
             raise HTTPException(status_code=404, detail="运行账号不存在")
+        check_row(account_index, account["public_account_identifier"])
         return account
 
     router.add_api_route(prefix + "/account-summaries", list_task_account_summaries, methods=["GET"],

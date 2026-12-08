@@ -7,6 +7,8 @@ import copy
 from datetime import datetime
 from uuid import uuid4
 
+from fastapi import HTTPException
+
 from module.config.multi_account_scheduler import set_timed_next_run, timed_next_run
 from module.config.utils import convert_to_underscore
 
@@ -23,9 +25,13 @@ def copy_timed_task_configuration(source, target) -> None:
     set_timed_next_run(target, timed_next_run(source))
 
 
-def copy_group_configuration(source, target_account) -> None:
-    existing = next((group for group in target_account.fixed_time_batch_list
-                     if group.name == source.name), None)
+def copy_group_configuration(source, target_account, *, overwrite_existing: bool) -> None:
+    matches = [group for group in target_account.fixed_time_batch_list if group.name == source.name]
+    if len(matches) > 1:
+        raise HTTPException(status_code=409, detail=f"目标账号 {target_account.public_account_identifier} 有多个「{source.name}」组，请先重命名再复制")
+    existing = matches[0] if matches else None
+    if existing is not None and not overwrite_existing:
+        raise HTTPException(status_code=409, detail="目标账号已有同名任务组，请确认覆盖")
     group = source.model_copy(deep=True)
     if existing is None:
         group.batch_id = uuid4().hex

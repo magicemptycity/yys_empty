@@ -4,15 +4,16 @@ from datetime import datetime, time, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ValidationError
 
 from module.config.model_overrides import model_with_field_overrides, model_with_group_overrides
 from module.config.utils import convert_to_underscore
-from module.config.multi_account_scheduler import quick_schedule_next_run
-from module.config.multi_account_scheduler import earliest_account_run
+from module.config.multi_account_scheduler import quick_schedule_next_run, save_independent_schedule
+from module.server.multi_account_identity import account_request
+from module.server.multi_account_section_edit import AccountSectionEdit
 from module.server.api_logger import ApiLoggingRoute
-from module.server.multi_account_schedule_commit import broadcast_schedule_overview, broadcast_schedule_overviews, commit_schedule_change
+from module.server.multi_account_schedule_commit import broadcast_schedule_overview, broadcast_schedule_overviews
 from module.server.multi_account_copy_service import copy_group_configuration, copy_task_configuration
 from module.server.multi_account_account_write_service import (
     add_account as _add_account,
@@ -51,12 +52,13 @@ from module.server.multi_account_copy_router_factory import register_account_cop
 from module.server.multi_account_feature_registry import FEATURE_BY_KEY
 from module.server.multi_account_read_router_factory import register_account_read_routes, summarize_group_account
 from module.server.main_manager import mm
-from module.server.multi_account_router_support import is_multi_account_task, runnable_account
+from module.server.multi_account_router_support import is_multi_account_task
 from module.server.multi_account_task_config_service import (
     apply_private_args as _apply_private_args,
     convert_argument as _convert_argument,
     default_private_config as _build_default_private_config,
     default_task_args as _default_task_args,
+    edit_independent_scheduler,
     find_group as _find_group,
     has_task_script as _has_task_script,
     public_account as _public_account,
@@ -77,7 +79,7 @@ from tasks.Component.config_scheduler import Scheduler
 from tasks.MultiAccountTaskOrchestration.task_name_resolver import TASK_NAME_ALIASES, TaskNameResolver
 
 
-multi_account_task_orchestration_app = APIRouter(route_class=ApiLoggingRoute)
+multi_account_task_orchestration_app = APIRouter(route_class=ApiLoggingRoute, dependencies=[Depends(account_request)])
 multi_account_shared_account_app = APIRouter(route_class=ApiLoggingRoute)
 
 
@@ -94,17 +96,6 @@ def _section(script_name: str, *, model=None):
     if section is None:
         raise HTTPException(status_code=404, detail="当前配置没有多账号任务编排")
     return section
-
-
-def _all_shared_account_sections(script_name: str) -> dict[str, object]:
-    """公共账号库变更时，同步所有仍在使用通用账号库的多账号功能。"""
-    model = mm.config_cache(script_name).model
-    names = tuple(feature.key for feature in MULTI_ACCOUNT_FEATURES)
-    return {
-        name: section
-        for name in names
-        if (section := getattr(model, name, None)) is not None
-    }
 
 
 def _section_accounts(section):
@@ -124,45 +115,8 @@ def _library(script_name: str):
     return library
 
 
-def _save(script_name: str, **fields) -> None:
-    mm.config_cache(script_name).save_selected_fields(fields)
-
-
-def _refresh_all_outer_schedulers(script_name: str, sections: dict[str, object]) -> None:
-    """公共账号总开关变化后，立即重算所有新版多账号外层时间。"""
-    timed = sections.get("multi_account_repeat_timed")
-    if timed is not None:
-        from module.server.multi_account_repeat_timed_router import _refresh_outer_scheduler
-
-        _refresh_outer_scheduler(script_name, timed)
-
-    fixed = sections.get("multi_account_repeat_new_fixed")
-    if fixed is not None:
-        from module.server.multi_account_repeat_new_fixed_router import refresh_fixed_time_scheduler
-
-        refresh_fixed_time_scheduler(script_name, fixed)
-
-    orchestration = sections.get("multi_account_task_orchestration")
-    if orchestration is not None:
-        _refresh_orchestration_scheduler(orchestration, script_name)
-
-    for key in (
-        "multi_account_kekkai_utilize_new",
-        "multi_account_kekkai_activation_new",
-    ):
-        section = sections.get(key)
-        if section is None:
-            continue
-        next_runs = [
-            account.scheduler.next_run
-            for account in section.account_list
-            if runnable_account(script_name, account) and account.scheduler.enable
-        ]
-        section.scheduler.next_run = (
-            min(next_runs).replace(microsecond=0)
-            if next_runs
-            else datetime.max.replace(microsecond=0)
-        )
+def _begin_edit(script_name: str):
+    return AccountSectionEdit(mm.config_cache(script_name), FEATURE_BY_KEY["multi_account_task_orchestration"])
 
 
 async def _broadcast_multi_account_overview(script_name: str) -> None:
@@ -210,14 +164,8 @@ def _ensure_disabled_batch_task_entry(
     return _ensure_group_task(batch, task_name, MultiAccountRepeatNewFixedTimeBatchTask)
 
 
-
-
 def _scheduler_next_run(scheduler: Scheduler, *, run_now: bool) -> datetime:
     return quick_schedule_next_run(scheduler, run_now=run_now)
-
-
-def _fixed_batch_target(script_name: str, section) -> datetime | None:
-    return earliest_account_run(section, mm.config_cache(script_name).model, "orchestration")
 
 
 def _refresh_fixed_batch_next_run(batch: MultiAccountRepeatNewFixedTimeBatch, *, now: datetime | None = None, force: bool = False) -> None:
@@ -226,11 +174,6 @@ def _refresh_fixed_batch_next_run(batch: MultiAccountRepeatNewFixedTimeBatch, *,
         return
     if batch.scheduler.next_run.year <= 2023 and force:
         batch.scheduler.next_run = (now or datetime.now()).replace(microsecond=0)
-
-
-def _refresh_orchestration_scheduler(section, script_name: str) -> None:
-    target = _fixed_batch_target(script_name, section)
-    section.scheduler.next_run = (target or (datetime.now() + timedelta(days=1))).replace(microsecond=0)
 
 
 def _serialize_fixed_batch(batch):
@@ -247,10 +190,6 @@ def _task_display_name(task_name: str) -> str:
     canonical_name = TaskNameResolver.resolve(task_name) or task_name.strip()
     aliases = TASK_NAME_ALIASES.get(canonical_name, [])
     return aliases[0] if aliases else canonical_name
-
-
-
-
 
 
 def _find_task_entry(account: MultiAccountRepeatNewAccount, task_name: str) -> MultiAccountRepeatNewTask | None:
@@ -283,19 +222,6 @@ def _ensure_disabled_single_task_entry(
     return entry
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 def _default_private_config(script_name: str, task_name: str) -> dict:
     return _build_default_private_config(
         script_name, task_name, include_scheduler=False
@@ -320,38 +246,77 @@ async def list_public_accounts(script_name: str):
     return {"accounts": accounts}
 
 
-@multi_account_shared_account_app.post('/{script_name}/shared-accounts')
-async def add_public_account(script_name: str, identifier: str):
-    library = _library(script_name)
-    normalized = identifier.strip()
-    if not normalized:
+class PublicAccountProfile(BaseModel, extra="forbid"):
+    # Form-owned fields only. Enable switches and runtime state are edited separately.
+    identifier: str
+    character: str
+    svr: str
+    account: str
+    account_alias: str
+    apple_or_android: bool
+
+
+def _add_public_profile(script_name, values):
+    key = values["identifier"].strip()
+    if not key:
         raise HTTPException(status_code=400, detail="账号标识不能为空")
-    if library.find(normalized) is not None:
-        raise HTTPException(status_code=400, detail="账号标识已存在")
-    library.account_list = [item for item in library.account_list if item.identifier.strip()]
-    library.account_list.append(SharedPublicAccount(identifier=normalized))
-    library.account_count = max(1, len(library.account_list))
-    _save(script_name, multi_account_shared_accounts=library)
+    def add(library):
+        if library.find(key) is not None:
+            raise HTTPException(status_code=400, detail="账号标识已存在")
+        profile = SharedPublicAccount(**{**values, "identifier": key})
+        library.account_list = [row for row in library.account_list if row.identifier.strip()] + [profile]
+        library.account_count = len(library.account_list)
+        return library
+    mm.config_cache(script_name).update_selected_field('multi_account_shared_accounts', add)
     return True
 
 
+@multi_account_shared_account_app.post('/{script_name}/shared-accounts/profile')
+async def create_public_profile(script_name: str, profile: PublicAccountProfile):
+    return _add_public_profile(script_name, profile.model_dump())
+
+
+@multi_account_shared_account_app.put('/{script_name}/shared-accounts/profile')
+async def edit_public_profile(script_name: str, original: PublicAccountProfile, profile: PublicAccountProfile):
+    before = original.model_dump()
+    changes = {k: v for k, v in profile.model_dump().items() if before[k] != v}
+    return await _update_public_profile(script_name, original.identifier, changes, expected=before)
+
+
+@multi_account_shared_account_app.post('/{script_name}/shared-accounts')
+async def add_public_account(script_name: str, identifier: str):
+    return _add_public_profile(script_name, {"identifier": identifier})
+
+
 @multi_account_shared_account_app.put('/{script_name}/shared-accounts/{identifier}/{field}/value')
+@multi_account_shared_account_app.put('/{script_name}/shared-accounts/value')
 async def set_public_account_value(script_name: str, identifier: str, field: str, types: str, value):
     field_name = convert_to_underscore(field)
-    if field_name not in {"identifier", "character", "svr", "account", "account_alias", "apple_or_android"}:
+    if field_name not in PublicAccountProfile.model_fields:
         raise HTTPException(status_code=400, detail="不支持修改该字段")
+    try:
+        replacement = str(value).strip() if field_name == "identifier" else _convert_argument(types, value)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=f"公共账号参数无效：{exc}") from exc
+    return await _update_public_profile(script_name, identifier, {field_name: replacement})
 
+
+async def _update_public_profile(script_name, identifier, changes, *, expected=None):
     def edit(model):
         # Read and validate both the public row and its references under the same
         # lock as runner checkpoints. Never write sections read before the lock.
         library = model.multi_account_shared_accounts
         original = _public_account(library, identifier)
+        if expected is not None and any(getattr(original, k) not in (expected[k], v) for k, v in changes.items()):
+            raise HTTPException(status_code=409, detail="公共账号资料已变更，请刷新后重试")
         try:
-            replacement = str(value).strip() if field_name == "identifier" else _convert_argument(types, value)
-            updated = model_with_field_overrides(original, {field_name: replacement})
+            overrides = dict(changes)
+            if "identifier" in overrides:
+                overrides["identifier"] = overrides["identifier"].strip()
+            updated = model_with_field_overrides(original, overrides)
         except (ValidationError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=f"公共账号参数无效：{exc}") from exc
-        if field_name == "identifier":
+        if "identifier" in changes:
             if not updated.identifier:
                 raise HTTPException(status_code=400, detail="账号标识不能为空")
             other = library.find(updated.identifier)
@@ -359,7 +324,7 @@ async def set_public_account_value(script_name: str, identifier: str, field: str
                 raise HTTPException(status_code=400, detail="账号标识已存在")
         library.account_list = [updated if item is original else item for item in library.account_list]
         fields = {"multi_account_shared_accounts": library}
-        renamed = original.identifier != updated.identifier
+        old_key, new_key = original.identifier.strip(), updated.identifier.strip()
         for feature in MULTI_ACCOUNT_FEATURES:
             section = getattr(model, feature.key, None)
             if section is None:
@@ -367,12 +332,12 @@ async def set_public_account_value(script_name: str, identifier: str, field: str
             referenced = False
             for accounts in _section_accounts(section):
                 for task_account in accounts:
-                    if task_account.public_account_identifier == original.identifier:
+                    if task_account.public_account_identifier.strip() == old_key:
                         _sync_task_account(task_account, updated)
                         referenced = True
             records = getattr(section, "shared_runtime_records", None)
-            if renamed and records is not None and original.identifier in records:
-                records[updated.identifier] = records.pop(original.identifier)
+            if old_key != new_key and records is not None and old_key in records:
+                records[new_key] = records.pop(old_key)
                 fields[feature.key] = section
             if referenced:
                 if original.is_valid() != updated.is_valid():
@@ -471,6 +436,7 @@ async def copy_missing_public_accounts_to_scripts(script_name: str, identifiers:
 
 
 @multi_account_shared_account_app.put('/{script_name}/shared-accounts/{identifier}/enable')
+@multi_account_shared_account_app.put('/{script_name}/shared-accounts/enable')
 async def set_public_account_enabled(script_name: str, identifier: str, enable: bool):
     """切换当前 OAS 实例内的账号总开关，不触碰任一功能的私有任务配置。"""
     def toggle(model):
@@ -489,28 +455,32 @@ async def set_public_account_enabled(script_name: str, identifier: str, enable: 
 
 
 @multi_account_shared_account_app.delete('/{script_name}/shared-accounts/{identifier}')
+@multi_account_shared_account_app.delete('/{script_name}/shared-accounts')
 async def delete_public_account(script_name: str, identifier: str):
-    library = _library(script_name)
-    _public_account(library, identifier)
-    sections = _all_shared_account_sections(script_name)
-    library.account_list = [item for item in library.account_list if item.identifier != identifier]
-    library.account_count = max(1, len(library.account_list))
-    for section in sections.values():
-        if hasattr(section, "instance_list"):
-            for instance in section.instance_list:
-                instance.normal.account_list = [
-                    item for item in instance.normal.account_list
-                    if item.public_account_identifier != identifier
-                ]
-            section.shared_runtime_records.pop(identifier, None)
-        else:
-            section.account_list = [
-                item for item in section.account_list
-                if item.public_account_identifier != identifier
-            ]
-    _refresh_all_outer_schedulers(script_name, sections)
-    _save(script_name, multi_account_shared_accounts=library, **sections)
-    await _broadcast_shared_account_overviews(script_name, sections)
+    key = identifier.strip()
+    changed = {}
+    def remove(model):
+        library = model.multi_account_shared_accounts
+        _public_account(library, key)
+        library.account_list = [a for a in library.account_list if a.identifier.strip() not in ('', key)]
+        library.account_count = max(1, len(library.account_list))
+        for feature in MULTI_ACCOUNT_FEATURES:
+            section = getattr(model, feature.key)
+            for rows in _section_accounts(section):
+                keep = [a for a in rows if a.public_account_identifier.strip() != key]
+                if len(keep) != len(rows):
+                    rows[:] = keep
+                    changed[feature.key] = section
+            records = getattr(section, 'shared_runtime_records', {})
+            for old_key in list(records):
+                if old_key.strip() == key:
+                    del records[old_key]
+                    changed[feature.key] = section
+            if feature.key in changed:
+                refresh_account_queue(section, model, feature)
+        return {'multi_account_shared_accounts': library, **changed}
+    mm.config_cache(script_name).update_selected_fields(remove)
+    await _broadcast_shared_account_overviews(script_name, changed)
     return True
 
 
@@ -537,7 +507,8 @@ async def copy_account_items_to_accounts(
     script_name: str, account_index: int, request: CopyOrchestrationItemsRequest,
 ):
     """Atomically copy selected groups and independent tasks, excluding runtime."""
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     source = _task_account(section, account_index)
     requested = list(dict.fromkeys(request.item_keys))
     groups = {f"group:{item.batch_id}": item for item in source.fixed_time_batch_list}
@@ -551,18 +522,6 @@ async def copy_account_items_to_accounts(
     targets = list(dict.fromkeys(request.target_account_indexes))
     if not targets or account_index in targets:
         raise HTTPException(status_code=400, detail="目标账号无效")
-    for index in targets:
-        target = _task_account(section, index)
-        collisions = any(
-            (key in groups and any(item.name == groups[key].name
-                                   for item in target.fixed_time_batch_list)) or
-            (key in singles and any(convert_to_underscore(item.task_name) ==
-                                    convert_to_underscore(singles[key].task_name)
-                                    for item in target.task_list))
-            for key in requested
-        )
-        if collisions and not request.overwrite_existing:
-            raise HTTPException(status_code=409, detail="目标账号已有同名编排项，请确认覆盖")
     candidate = copy.deepcopy(section)
     copied = {}
     for index in targets:
@@ -570,7 +529,7 @@ async def copy_account_items_to_accounts(
         for key in requested:
             if key in groups:
                 source_group = groups[key]
-                copy_group_configuration(source_group, target)
+                copy_group_configuration(source_group, target, overwrite_existing=request.overwrite_existing)
             else:
                 source_task = singles[key]
                 task = next((item for item in target.task_list
@@ -579,26 +538,24 @@ async def copy_account_items_to_accounts(
                 if task is None:
                     task = MultiAccountRepeatNewTask(task_name=source_task.task_name)
                     target.task_list.append(task)
+                elif not request.overwrite_existing:
+                    raise HTTPException(status_code=409, detail="目标账号已有同名编排项，请确认覆盖")
                 task.enable = source_task.enable
                 copy_task_configuration(source_task, task)
                 # Preserve existing status, progress, times and runtime records.
         copied[index] = requested
-    await commit_schedule_change(
-        script_name, candidate,
-        refresh=lambda name, value: _refresh_orchestration_scheduler(value, name),
-        save=lambda name, value: _save(name, multi_account_task_orchestration=value),
-        broadcast=_broadcast_multi_account_overview,
-    )
+    edit.save(candidate)
+    await _broadcast_multi_account_overview(script_name)
     return {"success": True, "copied": copied, "failed": {}}
 
 
 @multi_account_task_orchestration_app.post('/{script_name}/multi_account_task_orchestration/accounts')
 async def add_task_account(script_name: str, public_account_identifier: str):
-    section = _section(script_name)
-    source = _public_account(_library(script_name), public_account_identifier)
+    edit = _begin_edit(script_name)
+    section = edit.section
+    source = _public_account(edit.config.model.multi_account_shared_accounts, public_account_identifier)
     if _add_account(section, source, MultiAccountRepeatNewAccount):
-        _refresh_orchestration_scheduler(section, script_name)
-        _save(script_name, multi_account_task_orchestration=section)
+        edit.save(section)
         await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -621,17 +578,19 @@ async def delete_task_account(script_name: str, identifier: str):
 
 @multi_account_task_orchestration_app.post('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/tasks')
 async def add_task(script_name: str, account_index: int, task_name: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     key = _validate_task_name(script_name, task_name)
     if _add_task_entry(account, key, MultiAccountRepeatNewTask, mode="group"):
-        _save(script_name, multi_account_task_orchestration=section)
+        edit.save(section)
     return True
 
 @multi_account_task_orchestration_app.post('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/single-tasks')
 async def add_single_task(script_name: str, account_index: int, task_name: str):
     """新增独立单任务：一个任务、一份私有配置、一个原生 Scheduler。"""
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     normalized = _normalize_batch_task_names(script_name, task_name)
     if not normalized:
@@ -655,19 +614,20 @@ async def add_single_task(script_name: str, account_index: int, task_name: str):
         entry.private_config.setdefault("scheduler", {}).update(
             scheduler.model_dump(mode="json")
         )
-    _refresh_orchestration_scheduler(section, script_name)
-    _save(script_name, multi_account_task_orchestration=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return single_view(mm.config_cache(script_name).model, entry, datetime.now(), _task_display_name)
 
 
 @multi_account_task_orchestration_app.delete('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/tasks/{task_name}')
 async def delete_task(script_name: str, account_index: int, task_name: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     entry = _task_entry(account, task_name)
     _delete_task_entry(account, entry, mode="group")
-    _save(script_name, multi_account_task_orchestration=section)
+    edit.save(section)
     return True
 
 @multi_account_task_orchestration_app.get('/{script_name}/multi_account_task_orchestration/fixed-time-tasks')
@@ -696,7 +656,8 @@ async def list_fixed_time_tasks(script_name: str):
 
 @multi_account_task_orchestration_app.post('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/fixed-time-batches')
 async def add_fixed_time_batch(script_name: str, account_index: int, name: str | None = None, run_time: str | None = None):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     # “添加顺序任务组”即创建一个可运行的虚拟 OAS 任务：默认启用，
     # 并立即以原生 Scheduler 的等待规则生成下一次运行时间。
@@ -716,20 +677,21 @@ async def add_fixed_time_batch(script_name: str, account_index: int, name: str |
         scheduler=scheduler,
     )
     account.fixed_time_batch_list.append(batch)
-    _refresh_orchestration_scheduler(section, script_name)
-    _save(script_name, multi_account_task_orchestration=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return _serialize_fixed_batch(batch)
 
 
 @multi_account_task_orchestration_app.delete('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/fixed-time-batches/{batch_id}')
 async def delete_fixed_time_batch(script_name: str, account_index: int, batch_id: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     batch = _batch(account, batch_id)
     account.fixed_time_batch_list.remove(batch)
-    _refresh_orchestration_scheduler(section, script_name)
-    _save(script_name, multi_account_task_orchestration=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -742,7 +704,8 @@ async def copy_fixed_time_batch_to_accounts(
         target_account_indexes: str,
 ):
     """复制顺序任务组的调度、任务及私有配置，不复制运行记录。"""
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     source_account = _task_account(section, account_index)
     source_batch = _batch(source_account, batch_id)
     try:
@@ -777,28 +740,30 @@ async def copy_fixed_time_batch_to_accounts(
         copied_count += 1
     if not copied_count:
         raise HTTPException(status_code=400, detail="没有可复制的目标账号")
-    _refresh_orchestration_scheduler(section, script_name)
-    _save(script_name, multi_account_task_orchestration=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 @multi_account_task_orchestration_app.put('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/fixed-time-batches/{batch_id}/enable')
 async def set_fixed_time_batch_enable(script_name: str, account_index: int, batch_id: str, value: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     batch = _batch(_task_account(section, account_index), batch_id)
     batch.scheduler.enable = _convert_argument("boolean", value)
-    _refresh_orchestration_scheduler(section, script_name)
-    _save(script_name, multi_account_task_orchestration=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
 
 @multi_account_task_orchestration_app.put('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/fixed-time-batches/{batch_id}/run-time')
 async def set_fixed_time_batch_run_time(script_name: str, account_index: int, batch_id: str, value: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     batch = _batch(_task_account(section, account_index), batch_id)
     set_group_run_time(batch.scheduler, value)
-    _refresh_orchestration_scheduler(section, script_name)
-    _save(script_name, multi_account_task_orchestration=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -815,11 +780,12 @@ async def set_fixed_time_batch_schedule(
         random_week_days: int = 1,
 ):
     """兼容旧接口：一次性更新任务组调度器的时间和周期。"""
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     batch = _batch(_task_account(section, account_index), batch_id)
     set_group_schedule(batch.scheduler, run_time, schedule_mode, interval_days, weekdays, random_week_days)
-    _refresh_orchestration_scheduler(section, script_name)
-    _save(script_name, multi_account_task_orchestration=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -842,37 +808,40 @@ async def set_fixed_time_batch_scheduler_arg(
     value,
 ):
     """使用 OAS 原生 Scheduler 的校验规则更新一个顺序任务组。"""
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     batch = _batch(account, batch_id)
     edit_group_scheduler_arg(batch, argument, types, value, initialize_on_enable=True)
-    _refresh_orchestration_scheduler(section, script_name)
-    _save(script_name, multi_account_task_orchestration=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
 
 @multi_account_task_orchestration_app.put('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/fixed-time-batches/{batch_id}/quick-schedule')
 async def quick_schedule_fixed_time_batch(script_name: str, account_index: int, batch_id: str, run_now: bool = True):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     batch = _batch(_task_account(section, account_index), batch_id)
     batch.scheduler.next_run = _scheduler_next_run(batch.scheduler, run_now=run_now)
-    _refresh_orchestration_scheduler(section, script_name)
-    _save(script_name, multi_account_task_orchestration=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
 
 @multi_account_task_orchestration_app.post('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/fixed-time-batches/{batch_id}/rerun')
 async def rerun_fixed_time_batch(script_name: str, account_index: int, batch_id: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     batch = _batch(_task_account(section, account_index), batch_id)
     batch.last_complete_time = datetime(2023, 1, 1)
     batch.task_progress_time = datetime.now()
     batch.completed_task_list = ""
     batch.failed_task_list = ""
     batch.unfinished_task_list = ""
-    _save(script_name, multi_account_task_orchestration=section)
+    edit.save(section)
     return True
 
 
@@ -884,18 +853,20 @@ async def set_fixed_time_batch_last_complete_time(script_name: str, account_inde
             parsed = parsed.replace(tzinfo=None)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="完成时间格式错误，应为 YYYY-MM-DD HH:MM:SS") from exc
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     _batch(_task_account(section, account_index), batch_id).last_complete_time = parsed
-    _save(script_name, multi_account_task_orchestration=section)
+    edit.save(section)
     return True
 
 
 @multi_account_task_orchestration_app.put('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/fixed-time-batches/{batch_id}/tasks/order')
 async def reorder_fixed_time_batch_tasks(script_name: str, account_index: int, batch_id: str, task_names: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     batch = _batch(_task_account(section, account_index), batch_id)
     batch.task_list = _reorder_enabled_tasks(batch.task_list, task_names)
-    _save(script_name, multi_account_task_orchestration=section)
+    edit.save(section)
     return True
 
 
@@ -909,7 +880,8 @@ async def set_fixed_time_batch_task_status(script_name: str, account_index: int,
 
 @multi_account_task_orchestration_app.post('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/fixed-time-batches/{batch_id}/tasks')
 async def add_fixed_time_batch_task(script_name: str, account_index: int, batch_id: str, task_name: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     batch = _batch(account, batch_id)
     normalized = _normalize_batch_task_names(script_name, task_name)
@@ -918,8 +890,8 @@ async def add_fixed_time_batch_task(script_name: str, account_index: int, batch_
     task_key = normalized[0]
     _add_group_task(batch, task_key, MultiAccountRepeatNewFixedTimeBatchTask)
     _refresh_fixed_batch_next_run(batch, force=True)
-    _refresh_orchestration_scheduler(section, script_name)
-    _save(script_name, multi_account_task_orchestration=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -933,29 +905,31 @@ async def set_fixed_time_batch_task_enable(
     value: str,
 ):
     """停用或恢复任务组内任务，不删除其私有配置和运行记录。"""
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     batch = _batch(account, batch_id)
     entry = _batch_task_entry(batch, task_name)
     _set_entry_enabled(entry, _convert_argument("boolean", value))
     _refresh_fixed_batch_next_run(batch, force=True)
-    _refresh_orchestration_scheduler(section, script_name)
-    _save(script_name, multi_account_task_orchestration=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
 
 @multi_account_task_orchestration_app.delete('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/fixed-time-batches/{batch_id}/tasks/{task_name}')
 async def delete_fixed_time_batch_task(script_name: str, account_index: int, batch_id: str, task_name: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     batch = _batch(account, batch_id)
     entry = _batch_task_entry(batch, task_name)
     # OAS 左滑停用语义：不删除任务私有配置，仅取消当前任务组的启用状态。
     _set_entry_enabled(entry, False)
     _refresh_fixed_batch_next_run(batch, force=True)
-    _refresh_orchestration_scheduler(section, script_name)
-    _save(script_name, multi_account_task_orchestration=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -987,7 +961,8 @@ async def set_fixed_time_batch_task_arg(
         script_name: str, account_index: int, batch_id: str, task_name: str,
         group: str, argument: str, types: str, value,
 ):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     batch = _batch(account, batch_id)
     if convert_to_underscore(group) == "scheduler":
@@ -1001,7 +976,7 @@ async def set_fixed_time_batch_task_arg(
         if mode is None:
             raise HTTPException(status_code=400, detail="配置来源无效")
         entry.config_mode = mode
-        _save(script_name, multi_account_task_orchestration=section)
+        edit.save(section)
         return True
     task_config = getattr(mm.config_cache(script_name).model, convert_to_underscore(task_name), None)
     if not isinstance(task_config, BaseModel):
@@ -1017,21 +992,22 @@ async def set_fixed_time_batch_task_arg(
     except (ValidationError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"任务组私有参数无效：{exc}") from exc
     entry.private_config = private
-    _save(script_name, multi_account_task_orchestration=section)
+    edit.save(section)
     return True
 
 
 @multi_account_task_orchestration_app.put('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/fixed-time-batches/{batch_id}/tasks/{task_name}/private/default')
 async def reset_fixed_time_batch_task_private_config_to_default(script_name: str, account_index: int, batch_id: str, task_name: str):
     # 恢复任务模型的默认值，而不是清空后继续继承公共配置。
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     entry = _find_batch_task_entry(_batch(account, batch_id), task_name)
     # 从未保存过私有配置的停用任务本来就在使用默认值。
     if entry is None:
         return True
     entry.private_config = _default_private_config(script_name, entry.task_name)
-    _save(script_name, multi_account_task_orchestration=section)
+    edit.save(section)
     return True
 
 
@@ -1077,7 +1053,8 @@ async def get_private_args(script_name: str, account_index: int, task_name: str)
 
 @multi_account_task_orchestration_app.put('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/tasks/{task_name}/{group}/{argument}/value')
 async def set_private_arg(script_name: str, account_index: int, task_name: str, group: str, argument: str, types: str, value):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     account = _task_account(section, account_index)
     group_name = convert_to_underscore(group)
     entry = _ensure_disabled_single_task_entry(account, task_name)
@@ -1087,30 +1064,27 @@ async def set_private_arg(script_name: str, account_index: int, task_name: str, 
         if mode is None:
             raise HTTPException(status_code=400, detail="配置来源无效")
         entry.config_mode = mode
-        _save(script_name, multi_account_task_orchestration=section)
+        edit.save(section)
         return True
     task_config = getattr(mm.config_cache(script_name).model, convert_to_underscore(task_name), None)
     if not isinstance(task_config, BaseModel):
         raise HTTPException(status_code=400, detail="任务配置不存在")
     if group_name != "scheduler" and getattr(entry.config_mode, "value", entry.config_mode) != "private":
         raise HTTPException(status_code=400, detail="当前使用公共配置，请先切换为私有配置")
-    private = copy.deepcopy(entry.private_config)
-    private.setdefault(convert_to_underscore(group), {})[convert_to_underscore(argument)] = _convert_argument(types, value)
-    candidate = task_config.__class__()
-    try:
-        candidate = model_with_group_overrides(candidate, private)
-    except (ValidationError, ValueError, TypeError) as exc:
-        raise HTTPException(status_code=400, detail=f"私有参数无效：{exc}") from exc
-    entry.private_config = private
     if group_name == "scheduler":
-        scheduler = _single_task_scheduler(script_name, entry)
-        if scheduler is not None and scheduler.enable and scheduler.next_run.year <= 2023:
-            scheduler.next_run = _scheduler_next_run(scheduler, run_now=False)
-            entry.private_config.setdefault("scheduler", {}).update(
-                scheduler.model_dump(mode="json")
-            )
-        _refresh_orchestration_scheduler(section, script_name)
-    _save(script_name, multi_account_task_orchestration=section)
+        scheduler = edit_independent_scheduler(entry, task_config.scheduler, normalized_argument, types, value)
+        if normalized_argument == "enable" and scheduler.enable and scheduler.next_run.year <= 2023:
+            save_independent_schedule(entry, _scheduler_next_run(scheduler, run_now=False), scheduler)
+    else:
+        private = copy.deepcopy(entry.private_config)
+        private.setdefault(convert_to_underscore(group), {})[convert_to_underscore(argument)] = _convert_argument(types, value)
+        candidate = task_config.__class__()
+        try:
+            candidate = model_with_group_overrides(candidate, private)
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=f"私有参数无效：{exc}") from exc
+        entry.private_config = private
+    edit.save(section)
     if group_name == "scheduler":
         await _broadcast_multi_account_overview(script_name)
     return True
@@ -1118,15 +1092,16 @@ async def set_private_arg(script_name: str, account_index: int, task_name: str, 
 
 @multi_account_task_orchestration_app.put('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/single-tasks/{task_name}/quick-schedule')
 async def quick_schedule_single_task(script_name: str, account_index: int, task_name: str, run_now: bool = True):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     entry = _task_entry(_task_account(section, account_index), task_name)
     scheduler = _single_task_scheduler(script_name, entry)
     if scheduler is None:
         raise HTTPException(status_code=400, detail="任务调度器不存在")
     scheduler.next_run = _scheduler_next_run(scheduler, run_now=run_now)
     entry.private_config.setdefault("scheduler", {}).update(scheduler.model_dump(mode="json"))
-    _refresh_orchestration_scheduler(section, script_name)
-    _save(script_name, multi_account_task_orchestration=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
 
@@ -1147,7 +1122,8 @@ async def copy_private_args_to_accounts(
 
 @multi_account_task_orchestration_app.put('/{script_name}/multi_account_task_orchestration/accounts/{account_index}/tasks/{task_name}/private/default')
 async def reset_private_args_to_default(script_name: str, account_index: int, task_name: str):
-    section = _section(script_name)
+    edit = _begin_edit(script_name)
+    section = edit.section
     entry = _find_task_entry(_task_account(section, account_index), task_name)
     # 未启用且从未保存过私有配置时，本来就在使用默认值。
     if entry is None:
@@ -1164,13 +1140,10 @@ async def reset_private_args_to_default(script_name: str, account_index: int, ta
     except (ValidationError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"默认私有参数无效：{exc}") from exc
     entry.private_config = private
-    _refresh_orchestration_scheduler(section, script_name)
-    _save(script_name, multi_account_task_orchestration=section)
+
+    edit.save(section)
     await _broadcast_multi_account_overview(script_name)
     return True
-
-
-
 
 
 register_account_copy_route(
