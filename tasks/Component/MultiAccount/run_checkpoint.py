@@ -5,6 +5,8 @@ switches never belong in a checkpoint, even when the UI hasn't changed them.
 """
 from copy import deepcopy
 
+from module.config.utils import WEEK_DRAW_FIELDS
+
 
 _FIELDS = ('last_complete_time', 'task_progress_time', 'completed_task_list',
            'failed_task_list', 'unfinished_task_list', 'status', 'next_run',
@@ -32,17 +34,31 @@ def _leaves(value, path):
         yield path, deepcopy(value)
 
 
+def _row_fields(row):
+    fields = {}
+    if hasattr(row, 'scheduler'):
+        fields[('scheduler', 'next_run')] = row.scheduler.next_run
+        if getattr(row.scheduler, 'random_week_key', ''):
+            for name in WEEK_DRAW_FIELDS:
+                fields[('scheduler', name)] = deepcopy(getattr(row.scheduler, name))
+    for field in _FIELDS:
+        if hasattr(row, field):
+            fields.update(_leaves(getattr(row, field), (field,)))
+    return fields
+
+
 def snapshot(section):
-    result = {}
-    for key, row in _rows(section):
-        fields = {}
-        if hasattr(row, 'scheduler'):
-            fields[('scheduler', 'next_run')] = row.scheduler.next_run
-        for field in _FIELDS:
-            if hasattr(row, field):
-                fields.update(_leaves(getattr(row, field), (field,)))
-        result[key] = fields
-    return result
+    return {key: _row_fields(row) for key, row in _rows(section)}
+
+
+def adopt_committed_task_scheduler(checkpoint, account, planned, committed):
+    # The linked edit was committed against the live row, after flushing plan deltas.
+    # Adopt its baseline too: don't replay it over a later UI edit, or miss a later
+    # task result that happens to equal the pre-link time.
+    planned.private_config['scheduler'] = deepcopy(committed.private_config['scheduler'])
+    if hasattr(planned, 'next_run'):
+        planned.next_run = committed.next_run
+    checkpoint[(account.public_account_identifier.strip(), 'task', planned.task_name)] = _row_fields(planned)
 
 
 def save_checkpoint(config, field, plan, previous, refresh=None):

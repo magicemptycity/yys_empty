@@ -11,7 +11,7 @@ from pydantic import BaseModel, ValidationError
 
 from module.config.config_model import ConfigModel
 from module.config.weekly_schedule import WeeklySchedule
-from module.config.utils import convert_to_underscore, read_file, write_file
+from module.config.utils import convert_to_underscore, read_file, update_json_file, write_file
 from module.logger import logger
 
 
@@ -236,17 +236,18 @@ class ConfigManager:
         return errors
 
     @staticmethod
-    def _validate_config_model(name: str, data: dict[str, Any]) -> None:
+    def _validate_config_model(name: str, data: dict[str, Any]) -> ConfigModel:
         fields = ConfigManager._collect_unknown_field_errors(data, ConfigModel)
         fields.extend(ConfigManager._collect_dynamic_field_validation_errors(data, ConfigModel))
         model_data = copy.deepcopy(data)
         model_data.pop('config_name', None)
         try:
-            ConfigModel(config_name=name, **model_data)
+            model = ConfigModel(config_name=name, **model_data)
         except ValidationError as e:
             fields.extend(ConfigManager._format_validation_error(e))
         if fields:
             raise ConfigValidationError(fields)
+        return model
 
     @staticmethod
     def validate_task_key(task_name: str) -> str:
@@ -349,19 +350,22 @@ class ConfigManager:
         task_value = ConfigManager.validate_task_import_payload(task_key, data)
         validated_task_value = ConfigManager.validate_task_value(task_key, task_value)
 
+        def replace(config_data):
+            if not isinstance(config_data, dict):
+                raise ConfigJsonError("Config JSON root must be an object")
+            if task_key not in config_data:
+                raise ConfigNotFoundError(f'Task not found in config: {task_key}')
+            updated = {**config_data, task_key: validated_task_value}
+            model = ConfigManager._validate_config_model(name, updated)
+            if task_key == 'kekkai_activation' and 'multi_account_kekkai_activation_new' in updated:
+                # Commit the public edit and its effect on *current* account retry records together.
+                updated['multi_account_kekkai_activation_new'] = model.multi_account_kekkai_activation_new.model_dump()
+            return updated
+
         try:
-            config_data = read_file(file_path)
+            update_json_file(file_path, replace)
         except json.JSONDecodeError as e:
             raise ConfigJsonError(f'Config JSON parse failed: {e}') from e
-        if not isinstance(config_data, dict):
-            raise ConfigJsonError("Config JSON root must be an object")
-        if task_key not in config_data:
-            raise ConfigNotFoundError(f'Task not found in config: {task_key}')
-
-        new_config_data = copy.deepcopy(config_data)
-        new_config_data[task_key] = validated_task_value
-        ConfigManager._validate_config_model(name, new_config_data)
-        write_file(file_path, new_config_data)
         logger.info(f'import task {task_key} to {file_path}')
         return name, task_key
 

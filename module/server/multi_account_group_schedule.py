@@ -6,13 +6,13 @@ from pydantic import ValidationError
 
 from module.config.model_overrides import model_with_group_overrides
 from module.config.multi_account_scheduler import quick_schedule_next_run
-from module.config.utils import apply_random_week_schedule_edit, convert_to_underscore
+from module.config.utils import apply_week_rule_edit, convert_to_underscore
 from module.server.multi_account_task_config_service import convert_argument, serialize_group
 from tasks.Component.config_scheduler import ScheduleMode, Scheduler
 
 
 _FIELDS = {"enable", "next_run", "priority", "success_interval", "failure_interval", "server_update",
-           "schedule_mode", "delay_date", "weekdays", "random_week_days", "float_time"}
+           "schedule_mode", "delay_date", "weekdays", "random_week_days", "random_weekdays", "float_time"}
 
 
 def save_group_feature_public_arg(config, section_field, group, argument, types, value):
@@ -42,9 +42,8 @@ def edit_group_scheduler_arg(batch, argument, types, value, *, initialize_on_ena
         data = batch.scheduler.model_dump(mode="json")
         data[field] = convert_argument(types, value)
         scheduler = Scheduler.model_validate(data)
-        apply_random_week_schedule_edit(scheduler, field, getattr(scheduler, field))
-        if (field in {"schedule_mode", "weekdays", "random_week_days"} or
-                (initialize_on_enable and field == "enable" and scheduler.enable and scheduler.next_run.year <= 2023)):
+        apply_week_rule_edit(scheduler, field)
+        if initialize_on_enable and field == "enable" and scheduler.enable and scheduler.next_run.year <= 2023:
             scheduler.next_run = quick_schedule_next_run(scheduler, run_now=False)
         batch.scheduler = scheduler
     except (ValidationError, ValueError, TypeError) as exc:
@@ -95,5 +94,6 @@ def set_group_schedule(scheduler, run_time, schedule_mode, interval_days, weekda
     scheduler.random_week_days = random_week_days
     scheduler.random_week_key = ""
     scheduler.random_weekdays = []
+    scheduler.random_week_manual = False
     scheduler.random_week_rule = ""
     scheduler.next_run = quick_schedule_next_run(scheduler, run_now=False)

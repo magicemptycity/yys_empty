@@ -1,3 +1,4 @@
+from copy import deepcopy
 from datetime import datetime
 from typing import Any
 
@@ -31,6 +32,16 @@ class ScheduledAccountBase(ConfigBase, extra="allow"):
         default_factory=dict,
         json_schema_extra={"default": {}},
     )
+
+    def public_settings(self, public):
+        return public
+
+    def set_settings_mode(self, mode, public):
+        self.config_mode = MultiAccountTaskConfigMode(mode)
+
+    def copy_settings_from(self, source):
+        self.config_mode = source.config_mode
+        self.private_config = deepcopy(source.private_config)
 
     def is_valid(self) -> bool:
         return bool(

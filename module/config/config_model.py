@@ -10,7 +10,7 @@ import re
 import inflection
 
 from pathlib import Path
-from pydantic import BaseModel, ValidationError, Field
+from pydantic import BaseModel, ValidationError, Field, model_validator
 
 from module.config.utils import *
 from module.logger import logger
@@ -237,6 +237,11 @@ class ConfigModel(ConfigBase):
         data["config_name"] = config_name
         super().__init__(**data)
 
+    @model_validator(mode="after")
+    def sync_public_activation_preference(self):
+        self.multi_account_kekkai_activation_new.observe_public_card_type(self.kekkai_activation.activation_config.card_type)
+        return self
+
     def __setattr__(self, key, value):
         """
         只要修改属性就会触发这个函数 自动保存
@@ -311,6 +316,7 @@ class ConfigModel(ConfigBase):
 
         :return:
         """
+        self.sync_public_activation_preference()  # Also cover in-place edits and task/group copies.
         self.write_json(self.config_name, self.model_dump())
 
     @staticmethod
@@ -488,14 +494,8 @@ class ConfigModel(ConfigBase):
         # 设置参数
         try:
             setattr(group_object, argument, value)
-            if group == "scheduler" and argument in {
-                "schedule_mode", "weekdays", "random_week_days", "random_weekdays"
-            }:
-                apply_random_week_schedule_edit(group_object, argument, value)
-                if group_object.server_update != datetime.strptime(
-                    "09:00:00", "%H:%M:%S"
-                ).time():
-                    group_object.next_run = parse_next_server_schedule(group_object)
+            if group == "scheduler":
+                apply_week_rule_edit(group_object, argument)
             logger.info(f'Set arg {self.config_name}.{task}.{group}.{argument}.{value}')
             self.save()  # 我是没有想到什么方法可以使得属性改变自动保存的
             return True

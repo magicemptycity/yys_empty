@@ -3,17 +3,21 @@ from pydantic import BaseModel, PrivateAttr
 
 from module.config.config import Config
 from module.config.config_model import ConfigModel
+from module.config.multi_account_task_source import effective_task_config
 
 
 class _RunModel(ConfigModel):
     # Keep normal model/attribute access for legacy helpers, without copying every
     # configured account. Detach other sections only if a helper actually uses them.
     _shared: set[str] = PrivateAttr(default_factory=set)
+    _peers: dict = PrivateAttr(default_factory=dict)
 
     def __getattribute__(self, name):
         value = super().__getattribute__(name)
         if isinstance(value, BaseModel) and name in self._shared:
-            value = value.model_copy(deep=True)
+            entry = self._peers.get(name)
+            value = (value.model_copy(deep=True) if entry is None else effective_task_config(
+                value, entry, private_scheduler=isinstance(entry.private_config.get("scheduler"), dict)))
             BaseModel.__setattr__(self, name, value)
             self._shared.remove(name)
         return value
@@ -45,6 +49,11 @@ class AccountRunConfig(Config):
         self.model._shared = fields.keys() - {key}
         self._key = key
         self.baseline = active.model_dump()
+
+    def use_peer_settings(self, peers):
+        # Only consulted when a helper actually reads another task. Neither its
+        # settings nor any temporary changes enter the running task's checkpoint.
+        self.model._peers = peers
 
     @property
     def task_settings(self):

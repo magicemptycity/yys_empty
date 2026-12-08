@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import random
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from typing import ClassVar
 
 from module.config.multi_account_task_progress import set_task_local_status
-from module.config.multi_account_scheduler import resolve_independent_scheduler, timed_next_run, set_timed_next_run
+from module.config.multi_account_scheduler import resolve_independent_scheduler, timed_next_run, save_independent_schedule
 from module.config.utils import (
     convert_to_underscore,
-    parse_next_server_schedule,
+    next_run_from_scheduler,
 )
 from module.exception import RequestHumanTakeover, TaskEnd
 from module.logger import logger
@@ -46,8 +45,7 @@ class ScriptTask(MultiAccountRepeatNewBase):
             self._refresh_outer_next_run()
             raise TaskEnd(self.task_name)
 
-        # 只对已到运行时间的账号任务按优先级排序；相同优先级时保持账号、
-        # 任务列表原有顺序。这样 scheduler.priority 才会在定时版真正生效。
+        # 和账号任务列表一致：先比优先级，再比到期时间。
         due_plan = self._build_due_task_plan(now)
         if due_plan:
             logger.info(
@@ -91,7 +89,7 @@ class ScriptTask(MultiAccountRepeatNewBase):
                     continue
             self._publish_multi_account_overview(
                 "timed",
-                {"account_index": account_index + 1, "task_name": entry.task_name},
+                self._active_account_event(account_index, account, task_name=entry.task_name),
             )
             set_task_local_status(entry, "running")
             self._save_repeat_config()
@@ -121,17 +119,15 @@ class ScriptTask(MultiAccountRepeatNewBase):
             if scheduler is None:
                 continue  # Removed, disabled or postponed while switching.
             set_task_local_status(entry, "failed", now=now)
-            target = self._next_run_from_scheduler(scheduler, now, False, True, None)
-            self._sync_entry_scheduler_next_run(entry, target if target > now else now + timedelta(minutes=1))
+            target = next_run_from_scheduler(scheduler, now, success=False)
+            self._sync_entry_scheduler_next_run(entry, target if target > now else now + timedelta(minutes=1), scheduler)
 
     def _build_due_task_plan(
         self,
         now: datetime,
     ) -> list[tuple[int, int, int, MultiAccountRepeatTimedAccount, MultiAccountRepeatTimedTask]]:
-        """获取已到期任务，并按“优先级、账号顺序、任务顺序”排序。"""
-        due_plan: list[
-            tuple[int, int, int, MultiAccountRepeatTimedAccount, MultiAccountRepeatTimedTask]
-        ] = []
+        """优先级、到期时间均相同时，保留账号和任务的原顺序。"""
+        due_plan = []
         for account_index, account, live in self._planning_accounts():
             latest = {entry.task_name: entry for entry in live.task_list}
             for task_index, entry in enumerate(account.task_list):
@@ -139,15 +135,19 @@ class ScriptTask(MultiAccountRepeatNewBase):
                 if current is None or not entry.task_name:
                     continue
                 scheduler = self._entry_scheduler(current.task_name, current)
-                if not getattr(scheduler, "enable", False) or timed_next_run(current) > now:
+                if not getattr(scheduler, "enable", False):
+                    continue
+                next_run = timed_next_run(current)
+                if next_run > now:
                     continue
                 try:
                     priority = int(getattr(scheduler, "priority", 5))
                 except (TypeError, ValueError):
                     priority = 5
-                due_plan.append((account_index, task_index, priority, account, entry))
+                key = (priority, next_run, account_index, task_index)
+                due_plan.append((key, (account_index, task_index, priority, account, entry)))
 
-        return sorted(due_plan, key=lambda item: (item[2], item[0], item[1]))
+        return [entry for _, entry in sorted(due_plan, key=lambda item: item[0])]
 
     def _defer_tasks_for_server_update(self, now: datetime) -> bool:
         """维护期间顺延本 OAS 中所有即将运行的账号任务。"""
@@ -188,69 +188,7 @@ class ScriptTask(MultiAccountRepeatNewBase):
         task_config = getattr(self.config.model, convert_to_underscore(task_name), None)
         return resolve_independent_scheduler(getattr(task_config, "scheduler", None), entry)
 
-    def _sync_entry_scheduler_next_run(
-        self, entry: MultiAccountRepeatTimedTask, next_run: datetime
-    ) -> None:
-        """任务实际下次时间同时保存到私有调度器，供设置页读取和比较。"""
-        set_timed_next_run(entry, next_run)
-
-    def _next_run_from_scheduler(
-        self,
-        scheduler,
-        start_time: datetime,
-        success: bool | None,
-        server: bool,
-        target: datetime | None,
-    ) -> datetime:
-        """按 OAS 原生 Config.task_delay 规则计算账号任务下次运行时间。
-
-        账号任务虽然使用自己的 next_run 存储，但 scheduler 的所有时间字段
-        仍然必须保持和普通 OAS 实例一致：间隔、强制服务时间、日期间隔
-        和随机延迟都在这里统一处理。
-        """
-        candidates: list[datetime] = []
-        if success is not None:
-            interval = getattr(
-                scheduler,
-                "success_interval" if success else "failure_interval",
-                None,
-            )
-            if interval is None:
-                interval = timedelta(minutes=10)
-            candidates.append(start_time + interval)
-        if target is not None:
-            candidates.append(target)
-        if not candidates:
-            candidates.append(start_time + timedelta(minutes=10))
-
-        next_run = min(candidates).replace(microsecond=0)
-        if not server or scheduler is None or not hasattr(scheduler, "server_update"):
-            return next_run
-
-        float_time = getattr(scheduler, "float_time", time.min)
-        float_seconds = (
-            float_time.hour * 3600 + float_time.minute * 60 + float_time.second
-        )
-        random_float = random.randint(0, float_seconds)
-        server_update = scheduler.server_update
-        if server_update == time(hour=9):
-            # 与 OAS 默认 09:00 规则一致：在间隔结果上增加随机延迟。
-            return next_run + timedelta(seconds=random_float)
-
-        return parse_next_server_schedule(scheduler, random_float)
-
-    def _fallback_next_run(
-        self, task_name: str, entry: MultiAccountRepeatTimedTask, success: bool
-    ) -> datetime:
-        """任务未主动设置下次运行时间时，按 OAS 调度器规则推算。"""
-        scheduler = self._entry_scheduler(task_name, entry)
-        return self._next_run_from_scheduler(
-            scheduler, datetime.now(), success, server=True, target=None
-        )
-
-    def _tasks_for_link(self, account):
-        return [entry.task_name for entry in account.task_list
-                if entry.task_name and getattr(self._entry_scheduler(entry.task_name, entry), 'enable', False)]
+    _sync_entry_scheduler_next_run = staticmethod(save_independent_schedule)
 
     def _scheduler_for_link(self, account, task_name):
         key = convert_to_underscore(task_name)
@@ -264,11 +202,15 @@ class ScriptTask(MultiAccountRepeatNewBase):
     ) -> bool | None:
         """运行一项到期任务，并把配置型运行记录保存到该账号的任务项中。"""
         task_name = entry.task_name
+        inputs, peers = self._task_inputs_for_launch(account, task_name, entry)
+        if inputs is None:
+            return None
         last_exception: Exception | None = None
         for attempt in range(1, self.task_retry_limit + 1):
-            run_config = self._task_run_config(task_name, entry, private_scheduler=True)
+            run_config = self._task_run_config(task_name, inputs, private_scheduler=True)
+            run_config.use_peer_settings(peers)
             task_success = False
-            captured = {"next_run": None}
+            scheduler = run_config.task_settings.scheduler
             try:
                 task_obj = self.create_task_object(
                     task_name,
@@ -278,13 +220,8 @@ class ScriptTask(MultiAccountRepeatNewBase):
                 )
 
                 task_success = self._call_account_task(
-                    task_obj, task_name, account, check_due=attempt == 1,
-                    resolve_next=lambda start, success, server, target: self._next_run_from_scheduler(
-                        run_config.task_settings.scheduler,
-                        start, success, server, target,
-                    ),
+                    task_obj, task_name, account, own_scheduler=scheduler, check_due=attempt == 1,
                 )
-                captured["next_run"] = self._task_next_run
                 if task_success is None:
                     if self._task_next_run is not None:
                         self._sync_entry_scheduler_next_run(entry, self._task_next_run)
@@ -306,9 +243,8 @@ class ScriptTask(MultiAccountRepeatNewBase):
             finally:
                 if task_success:
                     self._save_private_runtime_record(entry, run_config)
-                    self._sync_entry_scheduler_next_run(
-                        entry, captured["next_run"] or self._fallback_next_run(task_name, entry, success=True),
-                    )
+                    target = self._task_next_run or next_run_from_scheduler(scheduler, datetime.now(), success=True)
+                    self._sync_entry_scheduler_next_run(entry, target, scheduler)
 
             if task_success:
                 logger.info(
@@ -325,7 +261,7 @@ class ScriptTask(MultiAccountRepeatNewBase):
                 return None
 
         self._push_error_notification(account, self._task_display_name(task_name), last_exception)
-        self._sync_entry_scheduler_next_run(
-            entry, self._fallback_next_run(task_name, entry, success=False)
-        )
+        scheduler = self._entry_scheduler(task_name, inputs)
+        target = next_run_from_scheduler(scheduler, datetime.now(), success=False)
+        self._sync_entry_scheduler_next_run(entry, target, scheduler)
         return False

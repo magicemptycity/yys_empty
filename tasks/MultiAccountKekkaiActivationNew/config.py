@@ -11,7 +11,7 @@ from tasks.Component.MultiAccount.multi_account_config import (
 )
 from tasks.Component.MultiAccount.scheduled_account_config import ScheduledAccountBase
 from tasks.Component.config_base import ConfigBase, Time
-from tasks.KekkaiActivation.config import ActivationConfig, ActivationScheduler
+from tasks.KekkaiActivation.config import ActivationConfig, ActivationScheduler, CardType
 
 
 class MultiAccountKekkaiActivationNewConfig(ConfigBase, extra="allow"):
@@ -31,6 +31,13 @@ class MultiAccountKekkaiActivationNewForbidPeriod(ConfigBase):
     end: Time = Field(default=time.fromisoformat("00:00:00"), title="结束时间")
 
 
+class PublicActivationProgress(ConfigBase):
+    card_not_found_count: int
+    card_type: CardType
+    # A later user edit of the public preferred type supersedes the automatic choice.
+    preferred_card_type: CardType | None  # None: a user edit retired this automatic choice.
+
+
 class MultiAccountKekkaiActivationNewAccount(ScheduledAccountBase, extra="allow"):
     """一个公共账号及其独立挂卡配置、禁止时段和运行时间。"""
 
@@ -45,8 +52,42 @@ class MultiAccountKekkaiActivationNewAccount(ScheduledAccountBase, extra="allow"
         default_factory=lambda: {"activation_config": ActivationConfig().model_dump()},
         json_schema_extra={"default": {}},
     )
+    # Legacy public profiles have no attributable retry history. Never seed from the outer task.
+    public_activation_progress: PublicActivationProgress | None = None
     # 默认没有禁止挂卡时段，可在页面中按需添加多条。
     forbid_periods: list[MultiAccountKekkaiActivationNewForbidPeriod] = Field(default_factory=list)
+
+    def public_settings(self, public: ActivationConfig) -> ActivationConfig:
+        progress = self.public_activation_progress
+        return public.model_copy(update={
+            'card_not_found_count': progress.card_not_found_count if progress else 0,
+            'card_type': (progress.card_type if progress and progress.preferred_card_type == public.card_type
+                          else public.card_type),
+        })
+
+    def set_settings_mode(self, mode, public: ActivationConfig):
+        if mode == self.config_mode:
+            return
+        # The settings source changes, not the identity of the account that is retrying.
+        private = self.private_config.setdefault('activation_config', {})
+        if mode == 'public':
+            active = ActivationConfig.model_validate(private)
+            self.public_activation_progress = PublicActivationProgress(
+                card_not_found_count=active.card_not_found_count, preferred_card_type=public.card_type,
+                card_type=active.card_type if active.card_not_found_count else public.card_type,
+            )
+        else:
+            active = self.public_settings(public)
+            private['card_not_found_count'] = active.card_not_found_count
+            if active.card_not_found_count:
+                private['card_type'] = active.card_type
+            self.public_activation_progress = None
+        super().set_settings_mode(mode, public)
+
+    def copy_settings_from(self, source):
+        super().copy_settings_from(source)
+        progress = source.public_activation_progress if source.config_mode == 'public' else None
+        self.public_activation_progress = progress.model_copy(deep=True) if progress else None
 
     @model_validator(mode="before")
     @classmethod
@@ -92,6 +133,10 @@ class MultiAccountKekkaiActivationNewAccount(ScheduledAccountBase, extra="allow"
 class MultiAccountKekkaiActivationNew(ConfigBase, extra="allow"):
     """使用通用公共账号库的独立多账号挂卡功能。"""
 
+    # Track actual template changes, including 太鼓 → 斗鱼 → 太鼓 between account launches.
+    observed_public_card_type: CardType | None = None
+    public_card_type_revision: int = 0
+
     scheduler: ActivationScheduler = Field(default_factory=ActivationScheduler)
     multi_account_kekkai_activation_new_config: MultiAccountKekkaiActivationNewConfig = Field(
         default_factory=MultiAccountKekkaiActivationNewConfig,
@@ -101,6 +146,18 @@ class MultiAccountKekkaiActivationNew(ConfigBase, extra="allow"):
         default_factory=list,
         json_schema_extra={"default": []},
     )
+
+    def observe_public_card_type(self, kind: CardType) -> None:
+        previous = self.observed_public_card_type
+        if previous == kind:
+            return
+        self.observed_public_card_type = kind
+        if previous is not None:
+            self.public_card_type_revision += 1
+        for row in self.account_list:
+            progress = row.public_activation_progress
+            if row.config_mode == 'public' and progress and (previous is not None or progress.preferred_card_type != kind):
+                progress.preferred_card_type = None  # Preserve count, scheduler and private settings.
 
     @model_validator(mode="before")
     @classmethod

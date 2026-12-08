@@ -440,6 +440,42 @@ def parse_next_server_schedule(scheduler, float_seconds: int = 0) -> datetime:
     )
 
 
+# These four fields are one native lottery result, not user configuration to clone wholesale.
+WEEK_DRAW_FIELDS = ('random_week_key', 'random_weekdays', 'random_week_rule', 'random_week_manual')
+WEEK_RULE_FIELDS = ('schedule_mode', 'weekdays', 'random_week_days', 'random_weekdays')
+
+
+def apply_week_rule_edit(scheduler, field):
+    """Native single-field edit: reset/validate the draw, but 09:00 keeps interval scheduling."""
+    if field in WEEK_RULE_FIELDS:
+        apply_random_week_schedule_edit(scheduler, field, getattr(scheduler, field))
+        if scheduler.server_update != time(hour=9):
+            scheduler.next_run = parse_next_server_schedule(scheduler)
+
+
+def next_run_from_scheduler(scheduler, start, success=None, server=True, target=None):
+    """Native task_delay calculation. A calendar draw may also update the supplied Scheduler."""
+    import random
+    from module.exception import ScriptError
+
+    candidates = []
+    if success is not None:
+        interval = scheduler.success_interval if success else scheduler.failure_interval
+        candidates.append(start + interval)
+    if target is not None:
+        candidates.append(nearest_future(target if isinstance(target, (tuple, list)) else [target]))
+    if not candidates:
+        raise ScriptError('Missing argument in delay_next_run, should set at least one')
+    value = min(candidates).replace(microsecond=0)
+    if server and hasattr(scheduler, 'server_update'):
+        jitter = scheduler.float_time
+        seconds = random.randint(0, jitter.hour * 3600 + jitter.minute * 60 + jitter.second)
+        if scheduler.server_update != time(hour=9):
+            return parse_next_server_schedule(scheduler, seconds)
+        value += timedelta(seconds=seconds)
+    return value
+
+
 def deep_get(d, keys, default=None):
     """
     Get values in dictionary safely.

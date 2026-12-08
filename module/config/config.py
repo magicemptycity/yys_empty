@@ -5,7 +5,6 @@ import copy
 import datetime
 import operator
 import threading
-import random
 from pathlib import Path
 from typing import Any
 
@@ -245,7 +244,7 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
         if selected_fields:
             self.save_selected_fields(None, *selected_fields)
             return
-        self.model.write_json(self.config_name, self.model.dict())
+        self.model.save()
 
     def _save_weekly_scheduler_changes(self, result: dict) -> None:
         # Priority checks can apply the weekly plan between two account tasks.
@@ -548,11 +547,12 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
         """
         from module.execution.schedule_capture import capture_schedule
         task = convert_to_underscore(task)
+        captured = capture_schedule(self, task, target=datetime.now().replace(microsecond=0), server=False,
+                                    require_enabled=not force_call)
+        if captured is not None:
+            return captured
         if self.model.deep_get(self.model, keys=f'{task}.scheduler.next_run') is None:
             raise ScriptError(f"Task to call: `{task}` does not exist in user config")
-
-        if capture_schedule(self, task, target=datetime.now().replace(microsecond=0), server=False):
-            return True
         task_enable = self.model.deep_get(self.model, keys=f'{task}.scheduler.enable')
         if force_call or task_enable:
             logger.info(f"Task call: {task}")
@@ -578,7 +578,8 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
         :return:
         """
         from module.execution.schedule_capture import capture_schedule
-        if capture_schedule(self, task, start_time=start_time, success=success, server=server, target=target):
+        if capture_schedule(self, task, start_time=start_time or datetime.now(), success=success,
+                            server=server, target=target) is not None:
             return
         # 加载配置文件
         self.reload()
@@ -599,59 +600,7 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
         if not start_time:
             start_time = datetime.now().replace(microsecond=0)
 
-        # 依次判断是否有自定义的下次运行时间
-        run = []
-        if success is not None:
-            interval = (
-                scheduler.success_interval
-                if success
-                else scheduler.failure_interval
-            )
-            if isinstance(interval, str):
-                interval = timedelta(interval)
-            run.append(start_time + interval)
-        # if server is not None:
-        #     if server:
-        #         server = scheduler.server_update
-        #         run.append(get_server_next_update(server))
-        if target is not None:
-            target = [target] if not isinstance(target, list) else target
-            target = nearest_future(target)
-            run.append(target)
-
-        next_run = None
-        # 排序
-        if not len(run):
-            raise ScriptError(
-                "Missing argument in delay_next_run, should set at least one"
-            )
-
-        run = min(run).replace(microsecond=0)
-        next_run = run
-
-        if server and hasattr(scheduler, 'server_update'):
-            # 加入随机延迟时间
-            float_seconds = (scheduler.float_time.hour * 3600 +
-                             scheduler.float_time.minute * 60 +
-                             scheduler.float_time.second)
-            random_float = random.randint(0, float_seconds)
-            # 默认 09:00:00 仍保持 OAS 原有行为；只有修改强制服务执行时间后，
-            # 才启用“间隔天数 / 指定星期”的强制日期规则。
-            if scheduler.server_update == time(hour=9):
-                next_run += timedelta(seconds=random_float)
-            else:
-                next_run = parse_next_server_schedule(scheduler, random_float)
-
-        # 将这些连接起来，方便日志输出
-        kv = dict_to_kv(
-            {
-                "success": success,
-                "server_update": server,
-                "target": target,
-            },
-            allow_none=False,
-        )
-        # logger.info(f"Delay task `{task}` to {next_run} ({kv})")
+        next_run = next_run_from_scheduler(scheduler, start_time, success, server, target)
 
         # 保证线程安全的
         self.lock_config.acquire()

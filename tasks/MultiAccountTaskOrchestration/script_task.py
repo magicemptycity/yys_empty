@@ -1,10 +1,9 @@
 import copy
 import importlib.util
 import re
-import random
 from hashlib import sha256
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Any, ClassVar
@@ -18,16 +17,16 @@ from module.exception import (
     TaskEnd,
 )
 from module.logger import logger
-from module.config.account_task_schedule import AccountTaskScheduleMixin, next_run_from_scheduler
+from module.config.account_task_schedule import AccountTaskScheduleMixin
 from pydantic import BaseModel, ValidationError
 from module.config.multi_account_task_progress import (
     checkpoint_daily_outcome, daily_task_plan, set_task_local_status, settle_completed_group,
     reconcile_normal_account_completion,
 )
 from module.config.account_run_config import AccountRunConfig
-from module.config.multi_account_scheduler import earliest_account_run, resolve_independent_scheduler
+from module.config.multi_account_scheduler import copy_week_draw, earliest_account_run, resolve_independent_scheduler, save_independent_schedule
 from module.config.multi_account_task_source import effective_task_config, uses_private_config
-from module.config.utils import convert_to_underscore, parse_next_server_schedule
+from module.config.utils import convert_to_underscore, next_run_from_scheduler
 from tasks.MultiAccountTaskOrchestration.task_name_resolver import TaskNameResolver
 from tasks.Restart.server_update import build_server_update_delay_target, is_server_update_window
 from tasks.Component.MultiAccount.multi_account_config import find_account
@@ -82,6 +81,11 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
         "MultiAccountTaskOrchestration": "多账号任务编排",
     }
 
+    @staticmethod
+    def _active_account_event(index, account, **details) -> dict:
+        # Keep the plan index for old clients; it is not a stable identity after a deletion.
+        return {"account_index": index + 1, "public_account_identifier": account.public_account_identifier.strip(), **details}
+
     def _publish_multi_account_overview(
         self,
         kind: str,
@@ -116,7 +120,7 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
             if live is None:
                 continue
             self._publish_multi_account_overview(
-                self.overview_kind, {"account_index": account_index + 1}
+                self.overview_kind, self._active_account_event(account_index, account_info)
             )
             logger.hr(f"处理账号 {account_info.character}-{account_info.svr}", 2)
             logger.info("开始处理账号 %s-%s", account_info.character, account_info.svr)
@@ -149,11 +153,10 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
         # 账号状态已逐项保存，清除活动账号并通知页面重新读取最终状态。
         self._publish_multi_account_overview(self.overview_kind, None)
 
-        incomplete_accounts = self._get_incomplete_accounts_today()
         if (
             self.fade_conf.multi_account_repeat_new_config.rerun_incomplete_accounts
             and not getattr(self, "_rerun_incomplete_accounts_done", False)
-            and incomplete_accounts
+            and (incomplete_accounts := self._get_incomplete_accounts_today())
         ):
             logger.warning(
                 "本轮结束后仍有账号今天未完成任务，重新执行一次多账号任务编排: %s",
@@ -227,16 +230,9 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
     @staticmethod
     def _scheduler_next_run(scheduler, *, success: bool) -> datetime:
         """复用 OAS Scheduler 成功/失败后的完整时间计算语义。"""
-        now = datetime.now().replace(microsecond=0)
-        interval = scheduler.success_interval if success else scheduler.failure_interval
-        next_run = now + interval
-        float_time = scheduler.float_time
-        random_float = random.randint(0, float_time.hour * 3600 + float_time.minute * 60 + float_time.second)
-        if scheduler.server_update == time(hour=9):
-            return next_run + timedelta(seconds=random_float)
-        return parse_next_server_schedule(scheduler, random_float)
+        return next_run_from_scheduler(scheduler, datetime.now(), success=success)
 
-    def _planning_accounts(self):
+    def _planning_accounts(self, *, log_skip=True):
         """共用一次账号快照筛选候选项；此快照不用于授权切号或执行。"""
         if not self.fade_conf.account_list:
             return
@@ -257,7 +253,7 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
 
         for account_index, account_info in enumerate(self.fade_conf.account_list):
             key = account_info.public_account_identifier.strip()
-            live = self._runnable_with_public(account_info, rows.get(key), public_accounts.get(key), log_skip=True)
+            live = self._runnable_with_public(account_info, rows.get(key), public_accounts.get(key), log_skip=log_skip)
             if live is not None:
                 yield account_index, account_info, live
 
@@ -315,7 +311,7 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
                     self._prepare_runnable_account(account_info, log_skip=True), item.task_name
                 ) is None:
                     continue
-            payload = {"account_index": account_index + 1}
+            payload = self._active_account_event(account_index, account_info)
             if item_type == "group":
                 payload["batch_id"] = item.batch_id
             else:
@@ -362,9 +358,9 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
                     self._defer_overdue_rerun(account, group.batch_id, ticket)
                     continue
                 current_account_id = account_id
-            self._publish_multi_account_overview(self.overview_kind, {
-                "account_index": account_index + 1, "batch_id": group.batch_id,
-            })
+            self._publish_multi_account_overview(self.overview_kind, self._active_account_event(
+                account_index, account, batch_id=group.batch_id,
+            ))
             logger.info("%s 的顺序组 %s 开始轮末补跑，仅尝试仍未完成的项一次", account.character, group.name)
             result = self._run_daily_tasks(account, group, ticket.names, batch_id=group.batch_id, rerun=ticket)
             failed |= result is False
@@ -418,18 +414,16 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
             if target <= now:
                 target = now.replace(microsecond=0) + timedelta(minutes=1)
             if kind == "group":
+                copy_week_draw(scheduler, item.scheduler)
                 item.scheduler.next_run = target
             else:
                 set_task_local_status(item, "failed", now=now)
-                item.private_config.setdefault("scheduler", {})["next_run"] = target.isoformat()
+                save_independent_schedule(item, target, scheduler)
             logger.warning("切换账号 %s-%s 失败，%s 顺延至 %s", account.character, account.svr,
                            item.name if kind == "group" else item.task_name, target)
         self._save_repeat_config()
 
     def _run_single_orchestration_task(self, account_info: MultiAccountRepeatNewAccount, entry: MultiAccountRepeatNewTask) -> bool | None:
-        scheduler = self._single_task_scheduler(entry)
-        if scheduler is None or not scheduler.enable or scheduler.next_run > datetime.now():
-            return None  # A previous task may have disabled/postponed an already planned item.
         set_task_local_status(entry, "running")
         self._save_repeat_config()
         success = self._run_task_with_retry(account_info, entry.task_name, entry, independent=True)
@@ -437,12 +431,8 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
             entry.status = "pending"
         else:
             set_task_local_status(entry, "completed" if success else "failed")
-        # Resolve again after execution so an in-task switch change is not overwritten.
-        if success is not None or self._task_next_run is not None:
-            scheduler = self._single_task_scheduler(entry)
-            target = (self._task_next_run if success is not False and self._task_next_run else
-                      self._scheduler_next_run(scheduler, success=bool(success)))
-            entry.private_config.setdefault("scheduler", {})["next_run"] = target.isoformat()
+        if self._task_next_run is not None:
+            entry.private_config.setdefault("scheduler", {})["next_run"] = self._task_next_run.isoformat()
         self._save_repeat_config()
         return success
 
@@ -561,14 +551,8 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
 
     def _get_incomplete_accounts_today(self) -> list[str]:
         """返回当前执行范围内今天尚未完整完成任务的有效账号。"""
-        accounts = []
-        for account_info in self.fade_conf.account_list:
-            live = self._prepare_runnable_account(account_info)
-            if live is None:
-                continue
-            if not self._is_account_completed_today(live):
-                accounts.append(f"{account_info.character}-{account_info.svr}")
-        return accounts
+        return [f"{account.character}-{account.svr}" for _, account, live in self._planning_accounts(log_skip=False)
+                if not self._is_account_completed_today(live)]
 
     def _edit_normal_root(self, edit) -> None:
         # Resolve only existing accounts/tasks in the locked, latest section. Never
@@ -675,10 +659,6 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
             ),
         )
 
-    def _tasks_for_link(self, account):
-        # Only existing independent single tasks; never ordinary lists or group members.
-        return [entry.task_name for entry in self._enabled_single_tasks(account)]
-
     def _scheduler_for_link(self, account, task_name):
         entry = self._schedule_entry(account, task_name)
         return self._single_task_scheduler(entry) if entry is not None else None
@@ -706,6 +686,10 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
         """执行单个任务，含首次最多尝试三次；停用时取消后续重试。"""
         self.current_account_info = account_info
         last_exception: Exception | None = None
+        inputs, peers = self._task_inputs_for_launch(account_info, task_name, task_entry, batch_id=batch_id)
+        if inputs is None:
+            self._task_next_run = None
+            return None
 
         def still_enabled(live):
             if independent:
@@ -733,7 +717,12 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
                 attempt,
                 attempt_limit,
             )
-            run_config = self._task_run_config(task_name, task_entry, private_scheduler=independent)
+            # Collections may checkpoint partial progress between attempts; keep
+            # that progress without changing the user settings frozen at launch.
+            if task_entry is not None:
+                inputs.runtime_record = task_entry.runtime_record
+            run_config = self._task_run_config(task_name, inputs, private_scheduler=independent)
+            run_config.use_peer_settings(peers)
             task_success = False
             try:
                 task_obj = self.create_task_object(
@@ -744,10 +733,15 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
                 )
                 if independent:
                     task_success = self._call_account_task(
-                        task_obj, task_name, account_info, check_due=attempt == 1,
+                        task_obj, task_name, account_info, own_scheduler=run_config.task_settings.scheduler, check_due=attempt == 1,
                     )
                     if task_success is None:
                         return None
+                    if task_success:
+                        scheduler = run_config.task_settings.scheduler
+                        if self._task_next_run is None:
+                            self._task_next_run = self._scheduler_next_run(scheduler, success=True)
+                        copy_week_draw(scheduler, task_entry.private_config.setdefault("scheduler", {}))
                 else:
                     # Ordinary lists and group members keep their original callbacks.
                     value = None
@@ -800,7 +794,34 @@ class ScriptTask(AccountTaskScheduleMixin, MultiAccountPriorityMixin, GameUi, Mu
             self._push_error_notification(account_info, task_display_name, last_exception)
             notice = _GroupFailureNotice.SENT
         self._restart_game()
+        if independent:
+            scheduler = self._single_task_scheduler(inputs)
+            self._task_next_run = self._scheduler_next_run(scheduler, success=False)
+            copy_week_draw(scheduler, task_entry.private_config.setdefault("scheduler", {}))
         return notice if batch_id is not None else False
+
+    def _task_inputs_for_launch(self, account, name, planned, *, batch_id=None):
+        """Read user settings from the just-committed start checkpoint, not the queue."""
+        # Both the daily checkpoint and an independent task's running checkpoint
+        # refresh config.model under the file lock. No extra disk read per task.
+        root = getattr(self.config.model, self.multi_account_config_attr)
+        section = self._normal_section(root, for_execution=True)
+        row = find_account(section, account.public_account_identifier) if section is not None else None
+        owner = self._active_batch(row, batch_id) if row is not None and batch_id is not None else row
+        live = self._get_task_entry(owner, name) if owner is not None else None
+        if live is None:
+            return None, {}  # Removed before dispatch; don't fall back to stale inputs.
+        # A nested helper (e.g. Pets running Orochi) uses the enclosing list's
+        # entry first. Outside that list there must be a unique same-account
+        # entry; never borrow another account/collection instance or guess a group.
+        peers = {}
+        for scope in (row, *getattr(row, 'fixed_time_batch_list', ())):
+            if scope is not owner:
+                for item in scope.task_list:
+                    peers[item.task_name] = item if item.task_name not in peers else None
+        peers.update((item.task_name, item) for item in owner.task_list)
+        inputs = live.model_copy(update={'runtime_record': planned.runtime_record} if planned is not None else {})
+        return inputs, peers
 
     def _get_task_entry(
         self,

@@ -1,12 +1,13 @@
 """Sequential named normal instances within one OAS scheduler task."""
 import copy
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import ClassVar
 
 from module.config.utils import convert_to_underscore
 from module.exception import TaskEnd
 from module.logger import logger
 from tasks.MultiAccountRepeatNewCollection.config import InstanceRunResult
+from tasks.MultiAccountRepeatNewCollection.service import sync_collection_schedule
 from tasks.MultiAccountRepeatNewNormal.script_task import ScriptTask as NormalScriptTask
 
 
@@ -80,11 +81,6 @@ class ScriptTask(NormalScriptTask):
             # Later instances of this execution must also see the committed changes.
             self.collection.shared_runtime_records.setdefault(identifier, {})[key] = copy.deepcopy(records[key])
 
-    @staticmethod
-    def _sync_collection_time(root):
-        targets = [i.normal.scheduler.next_run for i in root.instance_list if i.normal.scheduler.enable]
-        root.scheduler.next_run = min(targets) if targets else datetime.now() + timedelta(days=1)
-
     def _finish_instance(self, instance, *, failed, reschedule):
         scheduled_for = instance.normal.scheduler.next_run
 
@@ -97,7 +93,7 @@ class ScriptTask(NormalScriptTask):
                 scheduler = current.normal.scheduler
                 if reschedule and scheduler.next_run == scheduled_for:
                     scheduler.next_run = self._scheduler_next_run(scheduler, success=not failed)
-            self._sync_collection_time(root)
+            sync_collection_schedule(root)
 
         self._edit_normal_root(edit)
 
@@ -135,5 +131,5 @@ class ScriptTask(NormalScriptTask):
                 self._active_instance = None
             self._finish_instance(instance, failed=failed, reschedule=True)
         if not due:
-            self._edit_normal_root(self._sync_collection_time)
+            self._edit_normal_root(sync_collection_schedule)
         raise TaskEnd(self.task_name)

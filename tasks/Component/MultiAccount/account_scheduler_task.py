@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 import copy
-import random
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from typing import Any, ClassVar
 
 from module.config.account_run_config import AccountRunConfig
 from module.config.model_overrides import model_with_field_overrides
-from module.config.multi_account_scheduler import earliest_account_run
+from module.config.multi_account_scheduler import copy_week_draw, earliest_account_run
 from module.config.utils import (
     convert_to_underscore,
-    parse_next_server_schedule,
+    next_run_from_scheduler,
 )
 from module.exception import RequestHumanTakeover, TaskEnd
 from module.logger import logger
@@ -34,7 +33,6 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
     next_run_field: ClassVar[str]
     overview_kind: ClassVar[str]
     action_label: ClassVar[str]
-    persist_private_config_after_run: ClassVar[bool] = False
     retry_delay: ClassVar[timedelta] = timedelta(minutes=10)
 
     def run(self) -> None:
@@ -55,11 +53,12 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
             if not self._ready_or_defer(self._prepare_runnable_account(account, log_skip=True)):
                 continue
             self.current_account_info = account
-            self._publish_overview({"account_index": index + 1})
+            self._publish_overview(self._active_account_event(index, account))
             logger.hr(f"处理账号 {account.character}-{account.svr}", 2)
 
             switched = self._switch_account(account)
-            if not self._ready_or_defer(self._prepare_runnable_account(account, log_skip=True)):
+            launch = self._card_account_at_launch(account)
+            if not self._ready_or_defer(launch):
                 self._publish_overview(None)
                 continue
             if not switched:
@@ -69,7 +68,7 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
                     "切换账号",
                     getattr(self, "_last_switch_error", None),
                 )
-                self._schedule_account_next_run(account, success=False, start_time=datetime.now())
+                self._schedule_account_next_run(account, launch, success=False, start_time=datetime.now())
                 self._refresh_outer_next_run()
                 self._publish_overview(None)
                 continue
@@ -78,7 +77,7 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
             previous = getattr(self.config, "_save_selected_fields", None)
             self.config._save_selected_fields = {self.inner_task_config_attr}
             try:
-                if self._run_inner_with_retry(account) is False:
+                if self._run_inner_with_retry(account, launch) is False:
                     overall_failed = True
             finally:
                 self.config._save_selected_fields = previous
@@ -145,11 +144,23 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
         pending.sort(key=lambda item: item[:3])
         return [(index, account) for _, _, index, account in pending]
 
-    def _run_inner_with_retry(self, account: Any) -> bool | None:
+    def _card_account_at_launch(self, planned):
+        # One post-switch read for the public settings, account settings and guards.
+        # Keep the planned row exclusively as the checkpoint target.
+        try:
+            self.config.reload()
+            root = getattr(self.config.model, self.multi_account_config_attr)
+            row = find_account(root, planned.public_account_identifier)
+            return self._runnable_row(planned, row, self.config.model.multi_account_shared_accounts, log_skip=True)
+        except (OSError, ValueError, KeyError) as exc:
+            logger.warning("无法读取账号 %s 的启动配置，跳过执行：%s", planned.public_account_identifier, type(exc).__name__)
+            return None
+
+    def _run_inner_with_retry(self, account: Any, launch: Any) -> bool | None:
         """执行内层业务任务；失败重启并按统一上限重试。"""
         last_exception: Exception | None = None
         for attempt in range(1, self.task_retry_limit + 1):
-            run_config = self._card_run_config(account)
+            run_config = self._card_run_config(launch)
             public_backup = (copy.deepcopy(getattr(getattr(self.config, self.inner_task_config_attr), self.settings_group))
                              if run_config is self.config else None)
             captured: dict[str, datetime | None] = {"next_run": None}
@@ -177,7 +188,7 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
                         captured["next_run"] = target
                         return
                     captured["next_run"] = self._calculate_account_next_run(
-                        account,
+                        launch,
                         success=success is not False,
                         start_time=datetime.now() if finish else task_obj.start_time,
                     )
@@ -206,15 +217,15 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
                 if public_backup is not None:
                     # Public-mode card tasks retain their existing public save policy.
                     setattr(getattr(self.config, self.inner_task_config_attr), self.settings_group, public_backup)
-                elif started and self.persist_private_config_after_run:
-                    settings = getattr(run_config.task_settings, self.settings_group)
-                    account.private_config = {self.settings_group: settings.model_dump()}
+                elif started:
+                    self._save_card_changes(launch, run_config)
 
             if success:
                 next_time = captured["next_run"] or self._calculate_account_next_run(
-                    account, success=True, start_time=datetime.now()
+                    launch, success=True, start_time=datetime.now()
                 )
-                deferred = self._deferred_forbidden_time(account, next_time)
+                deferred = self._deferred_forbidden_time(launch, next_time)
+                copy_week_draw(launch.scheduler, account.scheduler)
                 self._set_account_next_run(account, deferred or next_time)
                 account.last_complete_time = datetime.now()
                 logger.info(
@@ -226,7 +237,7 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
             if not self._after_failed_attempt(account, attempt, self._ready_or_defer):
                 return None
 
-        self._schedule_account_next_run(account, success=False, start_time=datetime.now())
+        self._schedule_account_next_run(account, launch, success=False, start_time=datetime.now())
         self._push_error_notification(account, self.action_label, last_exception)
         logger.warning(
             "%s-%s %s连续失败，安排在 %s 重试",
@@ -235,25 +246,32 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
         )
         return False
 
+    def _save_card_changes(self, launch, run_config):
+        """Hook for inner tasks with account-specific progress; utilize has none."""
+
     def _card_run_config(self, account: Any):
         """临时套用账号私有配置，并由 Pydantic 统一转换存储格式。"""
-        if getattr(account.config_mode, "value", account.config_mode) == "public":
-            return self.config
-        overrides = account.private_config.get(self.settings_group, {})
-        if not isinstance(overrides, dict):
-            raise ValueError(f"账号私有{self.action_label}配置无效：{self.settings_group} 必须是对象")
+        if account.config_mode == "public":
+            public = getattr(getattr(self.config, self.inner_task_config_attr), self.settings_group)
+            active = account.public_settings(public)
+            if active is public:  # Features without per-account public progress retain native saves.
+                return self.config
+        else:
+            overrides = account.private_config.get(self.settings_group, {})
+            if not isinstance(overrides, dict):
+                raise ValueError(f"账号私有{self.action_label}配置无效：{self.settings_group} 必须是对象")
 
-        # 私有配置来自 JSON/API，TimeDelta 等字段是字符串；不能先 setattr 到
-        # 已类型化的模型后再 model_dump，否则序列化器会把字符串当 timedelta 使用。
-        try:
-            active = model_with_field_overrides(
-                self.settings_model(),
-                overrides,
-                # 兼容历史配置中已经从当前业务模型移除的字段。
-                ignore_unknown=True,
-            )
-        except (ValidationError, ValueError) as exc:
-            raise ValueError(f"账号私有{self.action_label}配置无效：{exc}") from exc
+            # 私有配置来自 JSON/API，TimeDelta 等字段是字符串；不能先 setattr 到
+            # 已类型化的模型后再 model_dump，否则序列化器会把字符串当 timedelta 使用。
+            try:
+                active = model_with_field_overrides(
+                    self.settings_model(),
+                    overrides,
+                    # 兼容历史配置中已经从当前业务模型移除的字段。
+                    ignore_unknown=True,
+                )
+            except (ValidationError, ValueError) as exc:
+                raise ValueError(f"账号私有{self.action_label}配置无效：{exc}") from exc
         section = getattr(self.config, self.inner_task_config_attr).model_copy(deep=True)
         setattr(section, self.settings_group, active)
         return AccountRunConfig(self.config, self.inner_task_config_attr, section)
@@ -337,29 +355,20 @@ class AccountSchedulerTaskBase(MultiAccountRepeatNewBase):
         target: datetime | None = None,
     ) -> datetime:
         """将 OAS Config.task_delay 规则应用到账号虚拟 Scheduler。"""
-        scheduler = account.scheduler
-        next_run = (target or (start_time + (
-            scheduler.success_interval if success else scheduler.failure_interval
-        ))).replace(microsecond=0)
-        float_time = scheduler.float_time
-        random_float = random.randint(
-            0, float_time.hour * 3600 + float_time.minute * 60 + float_time.second
-        )
-        if scheduler.server_update == time(hour=9):
-            return next_run + timedelta(seconds=random_float)
-        return parse_next_server_schedule(scheduler, random_float)
+        return next_run_from_scheduler(account.scheduler, start_time, success if target is None else None, target=target)
 
     def _schedule_account_next_run(
-        self, account: Any, *, success: bool, start_time: datetime
+        self, account: Any, launch: Any, *, success: bool, start_time: datetime
     ) -> None:
         self._set_account_next_run(
             account,
             self._calculate_account_next_run(
-                account, success=success, start_time=start_time
+                launch, success=success, start_time=start_time
             ),
         )
+        copy_week_draw(launch.scheduler, account.scheduler)
 
-    def _publish_overview(self, active: dict[str, int] | None) -> None:
+    def _publish_overview(self, active: dict[str, Any] | None) -> None:
         state_queue = getattr(self, "state_queue", None)
         if state_queue is not None:
             state_queue.put({

@@ -3,12 +3,12 @@
 Timed and orchestration tasks share the private scheduler switch, but the
 base Scheduler policy (inherit public vs. reset to defaults) stays explicit.
 """
-import random
-from datetime import datetime, time, timedelta
+import re
+from datetime import datetime, timedelta
 from typing import Any
 
 from module.config.model_overrides import model_with_field_overrides
-from module.config.utils import convert_to_underscore, parse_next_server_schedule
+from module.config.utils import WEEK_DRAW_FIELDS, convert_to_underscore, next_run_from_scheduler
 
 
 def private_scheduler_enabled(private_config: dict, public_scheduler: Any) -> bool:
@@ -61,8 +61,18 @@ def resolve_orchestration_scheduler(public_scheduler: Any, private_config: dict)
 
 def resolve_independent_scheduler(public_scheduler: Any, entry: Any) -> Any:
     """Scheduler is always private; config_mode only selects task parameters."""
+    private = entry.private_config
+    raw = private.get("scheduler")
+    scheduler = dict(raw) if isinstance(raw, dict) else {}
+    # Older account forms stored str(timedelta), e.g. "3:00:00" or "2 days, 3:00:00".
+    # The typed Scheduler expects "DD HH:MM:SS"; leave the stored profile untouched.
+    for key in ("success_interval", "failure_interval"):
+        value = scheduler.get(key)
+        if isinstance(value, str) and (m := re.fullmatch(r"(?:(\d+) days?, )?(\d{1,2}):(\d\d):(\d\d)", value)):
+            days, hours, minutes, seconds = m.groups()
+            scheduler[key] = f"{int(days or 0):02} {int(hours):02}:{minutes}:{seconds}"
     return resolve_private_scheduler(
-        public_scheduler, entry.private_config,
+        public_scheduler, {**private, "scheduler": scheduler},
         inherit_public=False,
         validate_raw_merge=True,
     )
@@ -82,25 +92,41 @@ def set_timed_next_run(entry: Any, value: Any) -> None:
     entry.next_run = value
 
 
+def copy_week_draw(scheduler, destination):
+    """Copy only the native draw when a detached Scheduler is checkpointed."""
+    if scheduler is None or not getattr(scheduler, 'random_week_key', ''):
+        return
+    for key in WEEK_DRAW_FIELDS:
+        value = getattr(scheduler, key)
+        if isinstance(destination, dict):
+            destination[key] = value
+        else:
+            setattr(destination, key, value)
+
+
+def save_independent_schedule(entry, value, scheduler=None):
+    private = entry.private_config.setdefault('scheduler', {})
+    if hasattr(entry, 'next_run'):
+        set_timed_next_run(entry, value)
+    else:
+        private['next_run'] = value.isoformat()
+    copy_week_draw(scheduler, private)
+
+
 def quick_schedule_next_run(scheduler: Any, *, run_now: bool) -> datetime:
     """OAS quick-run/quick-wait policy shared by per-account schedulers."""
     now = datetime.now().replace(microsecond=0)
     if run_now:
         return now - timedelta(days=1)
-    interval = getattr(scheduler, "success_interval", timedelta(days=1))
-    float_time = getattr(scheduler, "float_time", time.min)
-    float_seconds = float_time.hour * 3600 + float_time.minute * 60 + float_time.second
-    random_float = random.randint(0, float_seconds)
-    if getattr(scheduler, "server_update", time(hour=9)) == time(hour=9):
-        return now + interval + timedelta(seconds=random_float)
-    return parse_next_server_schedule(scheduler, random_float)
+    return next_run_from_scheduler(scheduler, now, success=True)
 
 
 def earliest_account_run(section, model, mode: str, *, in_scope=None) -> datetime | None:
     """Compute the virtual queue from one snapshot (safe inside a config transaction)."""
     targets = []
+    public_rows = model.multi_account_shared_accounts.by_identifier()
     for account in section.account_list:
-        public = model.multi_account_shared_accounts.find(account.public_account_identifier)
+        public = public_rows.get(account.public_account_identifier.strip())
         if not account.enabled or not public or not public.enabled or not public.is_valid():
             continue
         if in_scope is not None and not in_scope(public):

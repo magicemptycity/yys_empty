@@ -1,5 +1,5 @@
 """Edits for named normal instances, independent from their execution engine."""
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 from module.config.multi_account_scheduler import quick_schedule_next_run
@@ -8,6 +8,27 @@ from tasks.MultiAccountRepeatNewCollection.config import (
     NormalInstance,
 )
 from tasks.MultiAccountRepeatNewNormal.config import MultiAccountRepeatNewNormal
+
+
+def next_instance_run(collection):
+    return min((item.normal.scheduler.next_run for item in collection.instance_list if item.normal.scheduler.enable),
+               default=None)
+
+
+_RUNNER_REFRESH = object()
+
+
+def sync_collection_schedule(collection, *, previous_run=_RUNNER_REFRESH):
+    """A user edit auto-switches the master only on first enable / last disable.
+    Runner refreshes only compute the next wakeup, never change the master switch.
+    """
+    next_run = next_instance_run(collection)
+    if previous_run is not _RUNNER_REFRESH:
+        if next_run == previous_run:
+            return  # Unrelated edits also preserve a manually set master wakeup.
+        if (previous_run is None) != (next_run is None):
+            collection.scheduler.enable = next_run is not None
+    collection.scheduler.next_run = next_run or datetime.now() + timedelta(days=1)
 
 
 def get_instance(collection: MultiAccountRepeatNewCollection, instance_id: str) -> NormalInstance:
